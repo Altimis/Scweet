@@ -46,9 +46,10 @@ def echo():
 
 def _headers_of_one_call(url, cookies):
     account = {"username": "u", "auth_token": "a" * 40, "csrf": "c" * 32, "cookies": dict(cookies, ct0="c" * 32)}
-    session, _meta = AccountSessionBuilder(impersonate="chrome").build(account)
 
     async def call():
+        # Inside the loop, as in a run: curl_cffi 0.13 (Python 3.9) builds an AsyncSession only in a running loop.
+        session, _meta = AccountSessionBuilder(impersonate="chrome").build(account)
         await session.get(f"{url}/i/api/graphql/q/SearchTimeline")
         await session.close()
 
