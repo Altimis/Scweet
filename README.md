@@ -89,12 +89,6 @@ s = Scweet(auth_token="YOUR_AUTH_TOKEN",
 
 With several accounts or a rotating proxy, see [Multiple accounts & proxies](#multiple-accounts--proxies).
 
-Our proxy sponsor, [Proxy-Seller](https://proxy-seller.com/?utm_source=github&utm_medium=referral&utm_campaign=partner_promo&utm_term=github&partner=8S8IFKOYT12CE3), gives 15% off residential, ISP and IPv4 proxies with the code `SCWEET`.
-
-<p align="center">
-  <a href="https://proxy-seller.com/?utm_source=github&amp;utm_medium=referral&amp;utm_campaign=partner_promo&amp;utm_term=github&amp;partner=8S8IFKOYT12CE3"><img src="assets/sponsors/proxy-seller.png" alt="Proxy-Seller: residential, ISP and IPv4 proxies. Promo code SCWEET" width="560"></a>
-</p>
-
 ---
 
 ## What you can scrape
