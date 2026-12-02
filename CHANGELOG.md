@@ -4,7 +4,7 @@
 
 All notable changes to this project are documented in this file.
 
-## [Unreleased]
+## [5.9.0] - 2026-12-02
 
 A run now delivers what X has, or an error that names the cause, and every large method can yield its rows one at a time. Two defaults change behaviour, each to treat a defect: a search waits for the rate-limit window of X (`run_wait_max_s`, set `0` for the earlier stop), and a method raises where it returned `[]` for a refusal.
 

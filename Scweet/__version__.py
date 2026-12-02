@@ -1,3 +1,3 @@
-VERSION = (5, 8, 3)
+VERSION = (5, 9, 0)
 
 __version__ = '.'.join(map(str, VERSION))
