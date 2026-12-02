@@ -5,10 +5,10 @@ import json
 import logging
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
-from sqlalchemy import and_, delete, func, or_, select
+from sqlalchemy import and_, delete, func, or_, select, true, update
 
 from .account_session import DEFAULT_X_BEARER_TOKEN, prepare_account_auth_material
 from .schema import AccountTable, ManifestCacheTable, ResumeStateTable, RunTable
@@ -16,7 +16,9 @@ from .storage import init_db, session_scope
 
 logger = logging.getLogger(__name__)
 
-_REUSABLE_STATUSES = (1, 401, 403, 404)
+# 423 is a lock of the whole account. It rests `locked_cooldown_s`, then returns: the user can clear the lock at
+# https://x.com/account/access, and the next lease finds out.
+_REUSABLE_STATUSES = (1, 401, 403, 404, 423)
 
 
 def _today_string() -> str:
@@ -171,10 +173,12 @@ class AccountsRepo:
 
         with session_scope(self.db_path) as session:
             worker_slot = 0
+            skipped_ids: set[int] = set()
             while worker_slot < count:
                 stmt = (
                     select(AccountTable)
                     .where(*self._eligible_clauses(now_ts))
+                    .where(AccountTable.id.notin_(skipped_ids) if skipped_ids else true())
                     .order_by(func.coalesce(AccountTable.last_used, 0).asc(), AccountTable.id.asc())
                     .limit(1)
                 )
@@ -209,18 +213,93 @@ class AccountsRepo:
                         continue
 
                 lease_id = str(uuid.uuid4())
-                account.lease_id = lease_id
-                account.lease_run_id = run_id
-                account.lease_worker_id = f"{worker_id_prefix}:{worker_slot}"
-                account.lease_acquired_at = now_ts
-                account.lease_expires_at = now_ts + self.lease_ttl_s
-                account.busy = True
-                account.last_used = now_ts
-                session.flush()
+                # A conditional update, not a write of the row we read: a second process on the same state file
+                # can lease this account between our select and our write, and the plain write overwrote its
+                # lease, so both processes used one account at twice its rate.
+                claimed = session.execute(
+                    update(AccountTable)
+                    .where(AccountTable.id == account.id)
+                    .where(
+                        or_(
+                            AccountTable.lease_id.is_(None),
+                            AccountTable.lease_expires_at.is_(None),
+                            AccountTable.lease_expires_at <= now_ts,
+                        )
+                    )
+                    .values(
+                        lease_id=lease_id,
+                        lease_run_id=run_id,
+                        lease_worker_id=f"{worker_id_prefix}:{worker_slot}",
+                        lease_acquired_at=now_ts,
+                        lease_expires_at=now_ts + self.lease_ttl_s,
+                        busy=True,
+                        last_used=now_ts,
+                        # The age of the account for the library: the ramp of a young account reads it.
+                        first_used_at=func.coalesce(AccountTable.first_used_at, now_ts),
+                    )
+                    .execution_options(synchronize_session=False)
+                )
+                if claimed.rowcount != 1:
+                    skipped_ids.add(account.id)
+                    continue
+                session.refresh(account)
                 leases.append(_account_to_dict(account))
                 worker_slot += 1
 
         return leases
+
+    def next_available_at(
+        self, now_ts: Optional[float] = None, *, cooldown_reasons: Optional[tuple[str, ...]] = None
+    ) -> Optional[float]:
+        """The earliest time at which an account can take a lease, or None when no account ever can.
+
+        An account with a status that is not reusable, or with no credentials, never returns by itself. An account
+        at its daily cap returns at the next midnight UTC, because the cap counts one UTC day. With
+        `cooldown_reasons`, a resting account counts only when it rests for one of those reasons, and an account at
+        its daily cap does not count.
+        """
+        now_ts = float(now_ts or time.time())
+        today = _today_string()
+        next_midnight = (
+            datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
+        ).timestamp()
+        earliest: Optional[float] = None
+        with session_scope(self.db_path) as session:
+            rows = [_account_to_dict(row) for row in session.execute(select(AccountTable)).scalars().all()]
+        for row in rows:
+            status_value = _as_int(row.get("status"))
+            if status_value is not None and status_value not in _REUSABLE_STATUSES:
+                continue
+            if self.require_auth_material and not (
+                _as_str(row.get("auth_token")) and _as_str(row.get("csrf")) and _as_str(row.get("cookies_json"))
+            ):
+                continue
+            at = now_ts
+            try:
+                at = max(at, float(row.get("available_til") or 0.0))
+            except Exception:
+                pass
+            if (
+                cooldown_reasons is not None
+                and at > now_ts
+                and _as_str(row.get("cooldown_reason")) not in cooldown_reasons
+            ):
+                continue
+            if _as_str(row.get("lease_id")):
+                try:
+                    at = max(at, float(row.get("lease_expires_at") or now_ts))
+                except Exception:
+                    pass
+            if _as_str(row.get("last_reset_date")) == today and (
+                int(row.get("daily_requests", 0) or 0) >= int(self.daily_pages_limit)
+                or int(row.get("daily_tweets", 0) or 0) >= int(self.daily_tweets_limit)
+            ):
+                if cooldown_reasons is not None:
+                    continue
+                at = max(at, next_midnight)
+            if earliest is None or at < earliest:
+                earliest = at
+        return earliest
 
     def count_eligible(self, now_ts: Optional[float] = None) -> int:
         now_ts = now_ts or time.time()
@@ -361,13 +440,18 @@ class AccountsRepo:
             session.flush()
             return True
 
-    def record_usage(self, lease_id: str, pages: int = 0, tweets: int = 0) -> None:
+    def record_usage(self, lease_id: str, pages: int = 0, tweets: int = 0) -> bool:
+        """Count the usage of a lease. Returns False when the account reached a daily cap with it.
+
+        The lease checks the caps only when it takes an account, so a long follower list kept one account for hours:
+        400 requests on one lease against a cap of 300. The caller hands the work to another account on False.
+        """
         today = _today_string()
         with session_scope(self.db_path) as session:
             stmt = select(AccountTable).where(AccountTable.lease_id == lease_id).limit(1)
             account = session.execute(stmt).scalar_one_or_none()
             if account is None:
-                return
+                return True
 
             if account.last_reset_date != today:
                 account.daily_requests = 0
@@ -378,6 +462,10 @@ class AccountsRepo:
             account.daily_tweets = (account.daily_tweets or 0) + tweets
             account.total_tweets = (account.total_tweets or 0) + tweets
             session.flush()
+            return (
+                account.daily_requests < int(self.daily_pages_limit)
+                and account.daily_tweets < int(self.daily_tweets_limit)
+            )
 
     def upsert_account(self, account: dict) -> None:
         incoming_username = _as_str(account.get("username"))

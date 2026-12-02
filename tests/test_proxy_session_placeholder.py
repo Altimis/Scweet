@@ -45,12 +45,15 @@ class TestTheSessionPlaceholder:
         assert "alice" in url_a and "bob" in url_b
         assert url_a != url_b, "each account must get its own proxy session"
 
-    def test_a_rebuilt_session_gets_a_new_proxy_session(self):
-        """The retry path. A rebuilt session must reach a different exit IP, so the token must change."""
+    def test_a_rebuilt_session_keeps_the_exit_of_its_account(self):
+        """One account keeps one exit: one session at two IPs is the pattern of a stolen cookie.
+
+        A new exit comes only from `repin_proxy_session`, after a network failure (test_network_error_retry.py).
+        """
         builder = _builder()
         first = _build(builder, "alice")
         second = _build(builder, "alice")
-        assert first != second, "a session built again must get a new session token"
+        assert first == second, "a session built again must keep the session token of its account"
 
     def test_the_token_is_letters_and_digits_only(self):
         """The strictest provider accepts only letters and digits in a session name."""

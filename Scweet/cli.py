@@ -3,6 +3,8 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import textwrap
+from typing import Iterable
 
 
 def _add_auth_args(parser: argparse.ArgumentParser) -> None:
@@ -57,6 +59,25 @@ def _print_results(results: list) -> None:
     print(json.dumps(results, indent=2, default=str))
 
 
+def _consume(rows: Iterable[dict], pretty: bool) -> None:
+    """Pull every row of a stream, so the memory stays flat for any limit and --save writes each page as it arrives.
+
+    With --pretty, print the JSON array as the rows arrive. The text equals the output of `_print_results`.
+    """
+    if not pretty:
+        for _ in rows:
+            pass
+        return
+    first = True
+    for row in rows:
+        text = textwrap.indent(json.dumps(row, indent=2, default=str), "  ")
+        sys.stdout.write(("[\n" if first else ",\n") + text)
+        sys.stdout.flush()
+        first = False
+    sys.stdout.write("[]\n" if first else "\n]\n")
+    sys.stdout.flush()
+
+
 def _sanitize_query(query: str | None) -> str:
     """Strip whitespace and warn on unbalanced quotes."""
     if not query:
@@ -75,7 +96,7 @@ def _sanitize_query(query: str | None) -> str:
 
 def cmd_search(args: argparse.Namespace) -> None:
     client = _make_client(args)
-    results = client.search(
+    rows = client.iter_search(
         _sanitize_query(args.query),
         since=args.since,
         until=args.until,
@@ -112,13 +133,12 @@ def cmd_search(args: argparse.Namespace) -> None:
         save_format=args.save_format,
         save_name=args.save_name,
     )
-    if args.pretty:
-        _print_results(results)
+    _consume(rows, args.pretty)
 
 
 def cmd_profile_tweets(args: argparse.Namespace) -> None:
     client = _make_client(args)
-    results = client.get_profile_tweets(
+    rows = client.iter_profile_tweets(
         args.users,
         limit=args.limit,
         max_empty_pages=args.max_empty_pages,
@@ -128,13 +148,12 @@ def cmd_profile_tweets(args: argparse.Namespace) -> None:
         save_format=args.save_format,
         save_name=args.save_name,
     )
-    if args.pretty:
-        _print_results(results)
+    _consume(rows, args.pretty)
 
 
 def cmd_profile_media(args: argparse.Namespace) -> None:
     client = _make_client(args)
-    results = client.get_profile_media(
+    rows = client.iter_profile_media(
         args.users,
         limit=args.limit,
         max_empty_pages=args.max_empty_pages,
@@ -143,8 +162,7 @@ def cmd_profile_media(args: argparse.Namespace) -> None:
         save_format=args.save_format,
         save_name=args.save_name,
     )
-    if args.pretty:
-        _print_results(results)
+    _consume(rows, args.pretty)
 
 
 def cmd_tweet_info(args: argparse.Namespace) -> None:
@@ -224,7 +242,7 @@ def cmd_refresh_manifest(args: argparse.Namespace) -> None:
 
 def cmd_followers(args: argparse.Namespace) -> None:
     client = _make_client(args)
-    results = client.get_followers(
+    rows = client.iter_followers(
         args.users,
         limit=args.limit,
         max_empty_pages=args.max_empty_pages,
@@ -234,13 +252,12 @@ def cmd_followers(args: argparse.Namespace) -> None:
         save_format=args.save_format,
         save_name=args.save_name,
     )
-    if args.pretty:
-        _print_results(results)
+    _consume(rows, args.pretty)
 
 
 def cmd_following(args: argparse.Namespace) -> None:
     client = _make_client(args)
-    results = client.get_following(
+    rows = client.iter_following(
         args.users,
         limit=args.limit,
         max_empty_pages=args.max_empty_pages,
@@ -250,13 +267,12 @@ def cmd_following(args: argparse.Namespace) -> None:
         save_format=args.save_format,
         save_name=args.save_name,
     )
-    if args.pretty:
-        _print_results(results)
+    _consume(rows, args.pretty)
 
 
 def cmd_verified_followers(args: argparse.Namespace) -> None:
     client = _make_client(args)
-    results = client.get_verified_followers(
+    rows = client.iter_verified_followers(
         args.users,
         limit=args.limit,
         max_empty_pages=args.max_empty_pages,
@@ -266,8 +282,7 @@ def cmd_verified_followers(args: argparse.Namespace) -> None:
         save_format=args.save_format,
         save_name=args.save_name,
     )
-    if args.pretty:
-        _print_results(results)
+    _consume(rows, args.pretty)
 
 
 def cmd_user_info(args: argparse.Namespace) -> None:

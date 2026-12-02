@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from types import SimpleNamespace
 
@@ -20,17 +21,30 @@ from Scweet.scheduler import build_tasks_for_intervals, split_time_intervals
 
 
 class _FakeAccountsRepo:
+    """Leases like the real repository: an account that holds a lease or rests is not leased again."""
+
     def __init__(self, usernames: list[str]):
         self._usernames = usernames
         self.acquire_calls: list[dict] = []
         self.usage_calls: list[dict] = []
         self.release_calls: list[dict] = []
+        self._leased: dict[str, str] = {}
+        self._rest_until: dict[str, float] = {}
+        self._leases_made = 0
 
     def acquire_leases(self, count: int, run_id: str, worker_id_prefix: str):
         self.acquire_calls.append({"count": count, "run_id": run_id, "worker_id_prefix": worker_id_prefix})
         leases = []
-        for idx, username in enumerate(self._usernames[:count]):
-            leases.append({"username": username, "lease_id": f"lease-{idx + 1}"})
+        now = time.time()
+        for username in self._usernames:
+            if len(leases) >= count:
+                break
+            if username in self._leased.values() or self._rest_until.get(username, 0.0) > now:
+                continue
+            self._leases_made += 1
+            lease_id = f"lease-{self._leases_made}"
+            self._leased[lease_id] = username
+            leases.append({"username": username, "lease_id": lease_id})
         return leases
 
     def record_usage(self, lease_id: str, pages: int = 0, tweets: int = 0):
@@ -40,6 +54,9 @@ class _FakeAccountsRepo:
         self.release_calls.append(
             {"lease_id": lease_id, "fields_to_set": dict(fields_to_set), "fields_to_inc": dict(fields_to_inc or {})}
         )
+        username = self._leased.pop(lease_id, None)
+        if username is not None:
+            self._rest_until[username] = float(fields_to_set.get("available_til") or 0.0)
         return True
 
 
@@ -951,10 +968,15 @@ def test_runner_uses_initial_cursor_and_writes_resume_checkpoint():
         )
 
         assert result.stats.tasks_done == 1
+        # A cursor of the earlier, single-cursor checkpoint still starts the run.
         assert engine.cursors == ["START-CURSOR"]
-        assert len(resume_repo.saved) == 1
-        assert resume_repo.saved[0]["query_hash"] == "query-resume"
-        assert resume_repo.saved[0]["cursor"] == "NEXT-CURSOR"
+        # The checkpoint holds every open interval with its cursor: the plan at the start, then none open.
+        first, last = json.loads(resume_repo.saved[0]["cursor"]), json.loads(resume_repo.saved[-1]["cursor"])
+        assert first["intervals"] == [
+            {"since": "2026-02-01_00:00:00_UTC", "until": "2026-02-02_23:59:59_UTC", "cursor": "START-CURSOR"}
+        ]
+        assert last["intervals"] == []
+        assert all(row["query_hash"] == "query-resume" for row in resume_repo.saved)
         assert resume_repo.saved[0]["since"] == "2026-02-01_00:00:00_UTC"
         assert resume_repo.saved[0]["until"] == "2026-02-02_23:59:59_UTC"
         assert resume_repo.cleared == ["query-resume"]

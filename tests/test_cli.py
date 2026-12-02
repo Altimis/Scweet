@@ -48,6 +48,22 @@ class _FakeClient:
         self.user_info_calls.append((args, kwargs))
         return [{"screen_name": "elonmusk"}]
 
+    # The CLI pulls the streaming twin of each list method, so a run of any size holds no list in memory.
+    def iter_search(self, *args, **kwargs):
+        return iter(self.search(*args, **kwargs))
+
+    def iter_profile_tweets(self, *args, **kwargs):
+        return iter(self.get_profile_tweets(*args, **kwargs))
+
+    def iter_followers(self, *args, **kwargs):
+        return iter(self.get_followers(*args, **kwargs))
+
+    def iter_following(self, *args, **kwargs):
+        return iter(self.get_following(*args, **kwargs))
+
+    def iter_verified_followers(self, *args, **kwargs):
+        return iter(self.get_verified_followers(*args, **kwargs))
+
 
 # ── Parser: global auth/config args ───────────────────────────────────────
 

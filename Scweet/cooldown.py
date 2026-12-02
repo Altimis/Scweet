@@ -77,6 +77,13 @@ def compute_cooldown(
         locked_cooldown_s = float(_cfg(config, "locked_cooldown_s", 3600))
         return 423, now_ts + locked_cooldown_s + jitter, "locked"
 
+    # 471: X refused the search of this account with HTTP 200 (SEARCH_REFUSED_STATUS). It answers every query of
+    # that account in the same way, so a short rest only spends the next request. The status stays 1, so the
+    # account returns after the rest.
+    if status_code == 471:
+        refused_cooldown_s = float(_cfg(config, "search_refused_cooldown_s", 6 * 3600))
+        return 1, now_ts + refused_cooldown_s + jitter, "search_refused"
+
     # A page 401/403 is not proof of a dead account; only `proven_dead` (a failed self-lookup) earns the
     # long block, else the account returns after a short cooldown.
     if status_code in (401, 403):

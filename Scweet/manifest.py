@@ -3,8 +3,9 @@ import hashlib
 import json
 import logging
 import re
+import time
 from pathlib import Path
-from typing import Any, Optional, Tuple
+from typing import Any, Callable, Optional, Tuple
 
 from pydantic import BaseModel, Field, ValidationError, model_validator
 
@@ -219,12 +220,49 @@ class ManifestModel(BaseModel):
 
 
 class ManifestProvider:
-    def __init__(self, db_path: str, manifest_url: Optional[str], ttl_s: int):
+    def __init__(
+        self,
+        db_path: str,
+        manifest_url: Optional[str],
+        ttl_s: int,
+        *,
+        auto_refresh_s: float = 0.0,
+        scrape_kwargs: Optional[Callable[[], dict[str, Any]]] = None,
+    ):
         self.db_path = db_path
         self.manifest_url = manifest_url
         self.ttl_s = max(int(ttl_s), 1)
         self.repo = ManifestRepo(db_path)
         self.local_manifest_path = Path(__file__).with_name("default_manifest.json")
+        # The live scrape is refreshed when it is older than this; 0 never refreshes by itself. `scrape_kwargs`
+        # gives the cookies and the proxy of a usable account, because X serves the page only to such a request.
+        self.auto_refresh_s = max(0.0, float(auto_refresh_s or 0.0))
+        self.scrape_kwargs = scrape_kwargs
+        self._last_auto_refresh_try = 0.0
+
+    async def _auto_refresh_if_due(self) -> None:
+        """Scrape the ids and the switches of X again when the live scrape is older than `auto_refresh_s`.
+
+        Without it, the search sent the switches of the bundled manifest, which differ from the web client, unless
+        the user called `refresh_manifest()`. One try per hour at most, and a failure keeps the cached manifest.
+        """
+        if self.auto_refresh_s <= 0 or self.scrape_kwargs is None:
+            return
+        now = time.time()
+        if now - self._last_auto_refresh_try < 3600:
+            return
+        cached = self.repo.get_cached("x-live-scrape", allow_expired=True)
+        fetched_at = float((cached or {}).get("fetched_at") or 0.0)
+        if now - fetched_at < self.auto_refresh_s:
+            return
+        self._last_auto_refresh_try = now
+        try:
+            kwargs = self.scrape_kwargs() or {}
+            if not kwargs.get("cookies"):
+                return
+            await call_in_thread(self.scrape_from_x_sync, strict=True, force=True, **kwargs)
+        except Exception as exc:
+            logger.warning("The daily refresh of the query ids failed (%s); the run uses the cached manifest", exc)
 
     def _coerce_manifest(self, payload: Optional[dict[str, Any]]) -> Optional[ManifestModel]:
         if not isinstance(payload, dict):
@@ -318,24 +356,29 @@ class ManifestProvider:
                     return parsed_cached
             return local_manifest
 
+    def _live_scrape(self, *, allow_expired: bool) -> Optional[ManifestModel]:
+        cached = self.repo.get_cached("x-live-scrape", allow_expired=allow_expired)
+        if cached and isinstance(cached.get("manifest"), dict):
+            return self._coerce_manifest(cached["manifest"])
+        return None
+
     def get_manifest_sync(self) -> ManifestModel:
         """The manifest as the engine reads it now, with no network call."""
-        live_cached = self.repo.get_cached("x-live-scrape")
-        if live_cached and isinstance(live_cached.get("manifest"), dict):
-            parsed = self._coerce_manifest(live_cached["manifest"])
-            if parsed is not None:
-                return parsed
-        return self._load_local_manifest()
+        return (
+            self._live_scrape(allow_expired=False)
+            or self._live_scrape(allow_expired=True)
+            or self._load_local_manifest()
+        )
 
     async def get_manifest(self) -> ManifestModel:
-        local_manifest = self._load_local_manifest()
-
-        # Check live-scrape cache first (populated by scrape_from_x_sync).
-        live_cached = self.repo.get_cached("x-live-scrape")
-        if live_cached and isinstance(live_cached.get("manifest"), dict):
-            parsed = self._coerce_manifest(live_cached["manifest"])
-            if parsed is not None:
-                return parsed
+        await self._auto_refresh_if_due()
+        # A live scrape read the ids from X itself. After its TTL it is still newer than the bundled file: the
+        # engine fell back to the bundled ids one hour after `refresh_manifest()`, X answered 404, and every
+        # account rested for a cause that was not the account.
+        fresh_live = self._live_scrape(allow_expired=False)
+        if fresh_live is not None:
+            return fresh_live
+        local_manifest = self._live_scrape(allow_expired=True) or self._load_local_manifest()
 
         if not self.manifest_url:
             return local_manifest
@@ -381,6 +424,7 @@ class ManifestProvider:
         force: bool = False,
         cookies: Optional[dict[str, Any]] = None,
         proxy: Any = None,
+        account: Optional[str] = None,
     ) -> ManifestModel:
         """Fetch X's main.js bundle and extract fresh query IDs + features.
 
@@ -403,7 +447,7 @@ class ManifestProvider:
                 return parsed
 
         try:
-            scraped = scrape_manifest_from_x(cookies=cookies, proxy=proxy)
+            scraped = scrape_manifest_from_x(cookies=cookies, proxy=proxy, account=account)
             manifest = self._coerce_manifest(scraped)
             if manifest is None:
                 raise ManifestError("scraped manifest is invalid")
@@ -440,6 +484,7 @@ def scrape_manifest_from_x(
     chunk_fetch_max: int = 30,
     cookies: Optional[dict[str, Any]] = None,
     proxy: Any = None,
+    account: Optional[str] = None,
 ) -> dict[str, Any]:
     """Scrape X's main.js to extract fresh query IDs and per-operation features.
 
@@ -455,7 +500,8 @@ def scrape_manifest_from_x(
     from .http_utils import classify_x_page, describe_rejected_x_page, normalize_http_proxies
 
     session_kwargs: dict[str, Any] = {"impersonate": impersonate}
-    proxies = normalize_http_proxies(fill_proxy_session_placeholder(proxy, {"username": "manifest"}))
+    # The token of the account whose cookies the page load sends: the same exit as its API calls.
+    proxies = normalize_http_proxies(fill_proxy_session_placeholder(proxy, {"username": account or "manifest"}))
     if proxies:
         session_kwargs["proxies"] = proxies
     if cookies:
@@ -533,12 +579,22 @@ def scrape_manifest_from_x(
                 if key not in base_features:
                     base_features[key] = False
 
+        # SearchTimeline sends X's own list with the values of this logged-in user, in X's order, as the web
+        # client does. The home page holds `featureSwitch.defaultConfig` and then the user's own config.
+        user_values = read_feature_switch_values(resp.text)
+        own_search = search_switches_from_x(js_text, resp.text, base_features)
+        if own_search and user_values:
+            operation_features["search_timeline"] = own_search
+
         # Each operation keeps the switches that its own entry in main.js declares, with the value of
         # the base for a known switch. Not the default operation_features alone: with a fresh query id,
         # X answers 404 to a request whose features are not the ones the operation declares, while the
         # old id still tolerates them. So a scrape that drops these gives a manifest that fails.
         merged_operation_features = dict(_DEFAULT_MANIFEST.get("operation_features", {}))
         for manifest_key, names in operation_features.items():
+            if manifest_key == "search_timeline" and user_values:
+                merged_operation_features[manifest_key] = dict(names)
+                continue
             merged_operation_features[manifest_key] = {
                 name: base_features.get(name, False) for name in names
             }
@@ -652,6 +708,33 @@ def _fill_missing_operations(query_ids: dict[str, str], endpoints: dict[str, str
             continue
         query_ids[key] = default_id
         endpoints.setdefault(key, _ENDPOINT_TEMPLATES.get(key) or _DEFAULT_MANIFEST["endpoints"][key])
+
+
+_SWITCH_VALUE_RE = re.compile(r'"([A-Za-z0-9_]+)":\{"value":(true|false)')
+
+
+def read_feature_switch_values(home_html: str) -> dict[str, bool]:
+    """The value of each feature switch that X gives this logged-in user on its home page.
+
+    The page holds `featureSwitch.defaultConfig` and then the config of the user; a later value wins, as in the web
+    client. Without it, a switch that the bundled manifest did not know got False: compared with a request of the
+    web client on 2026-11-21, 9 of its 42 search switches were missing, 3 were extra, and 5 had another value.
+    """
+    start = (home_html or "").find('"featureSwitch":{')
+    if start < 0:
+        return {}
+    values: dict[str, bool] = {}
+    for match in _SWITCH_VALUE_RE.finditer(home_html, start):
+        values[match.group(1)] = match.group(2) == "true"
+    return values
+
+
+def search_switches_from_x(js_text: str, home_html: str, base_features: dict[str, Any]) -> dict[str, Any]:
+    """The switches of SearchTimeline as the web client sends them: X's own list, the user's values, X's order."""
+    found: dict[str, dict[str, bool]] = {}
+    _extract_operation_features(js_text, "SearchTimeline", "search_timeline", found)
+    values = read_feature_switch_values(home_html)
+    return {name: values.get(name, base_features.get(name, False)) for name in found.get("search_timeline", {})}
 
 
 def _extract_operation_features(

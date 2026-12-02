@@ -42,6 +42,10 @@ class InMemoryTaskQueue:
             task["lease_worker_id"] = worker_id
             return task
 
+    def has_work(self) -> bool:
+        """True while a task waits, a retry waits for its delay, or a worker holds a task."""
+        return not self._queue.empty() or self._pending_delays > 0 or bool(self._active_workers)
+
     def release_worker(self, worker_id: str) -> None:
         """Drop an exiting worker from the active set, or the other workers wait for ever for it."""
         self._active_workers.discard(worker_id)

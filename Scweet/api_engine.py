@@ -10,7 +10,7 @@ import uuid
 from typing import Any, Optional, Tuple
 from urllib.parse import urlparse
 
-from .http_utils import NO_SIGNATURE_DETAIL, UNSIGNED_REQUEST_STATUS
+from .http_utils import NO_SIGNATURE_DETAIL, SEARCH_REFUSED_STATUS, UNSIGNED_REQUEST_STATUS
 from .account_session import AccountSessionBuilder, repin_proxy_session
 from .cooldown import (
     compute_cooldown,
@@ -36,6 +36,7 @@ from .models import (
     UserIdsRequest,
 )
 from .query import build_effective_search_query, normalize_search_input
+from .streaming import CountingSink
 
 JSON_DECODE_STATUS = 598
 NETWORK_ERROR_STATUS = 599
@@ -66,6 +67,12 @@ AUTH_FAILURE_CODES = frozenset({32, 89})
 # request. Without this code the answer counts as a successful empty page and the account never rests.
 ACCOUNT_LOCKED_CODES = frozenset({326})
 ACCOUNT_LOCKED_STATUS = 423
+# The host api.x.com answers with the account; x.com/i/api/1.1 answers 404. Without x-client-transaction-id the
+# endpoint answers code 34 for every account.
+SEARCH_SAFETY_URL = "https://x.com/i/api/1.1/strato/column/User/{user_id}/search/searchSafety"
+VERIFY_CREDENTIALS_URL = (
+    "https://api.x.com/1.1/account/verify_credentials.json?include_entities=false&skip_status=true"
+)
 
 HTTP_MODE_AUTO = "auto"
 HTTP_MODE_ASYNC = "async"
@@ -253,6 +260,7 @@ class ApiEngine:
             timeout_s=manifest.timeout_s,
             session=provided_session,
             account_context=account_context,
+            referer=self._search_page_url(params),
         )
 
         if status_code != 200 or data is None:
@@ -314,9 +322,34 @@ class ApiEngine:
         skipped: list[dict[str, Any]] = []
         errors: list[dict[str, Any]] = []
         last_error_status: Optional[int] = None
+        limiter = self._account_limiter(self._profile_window_limit())
+        requests_sent = 0
+        last_headers: Optional[dict[str, Any]] = None
+        stop_status: Optional[int] = None
 
         try:
             for idx, target in enumerate(targets):
+                if stop_status is not None and owns_session:
+                    # The account reached its window or X refused it: it rests, and the next handles go to
+                    # another account. Before, every later handle went to X from the same account at full speed.
+                    await self._release_profile_lease(
+                        lease_id, stop_status, last_headers, requests_sent, session=active_session, builder=builder
+                    )
+                    active_session, leased_account, lease_id, builder = await self._acquire_profile_session()
+                    limiter = self._account_limiter(self._profile_window_limit())
+                    requests_sent, last_headers, stop_status = 0, None, None
+                    if active_session is None:
+                        last_error_status = 503
+                        for rest_idx in range(idx, len(targets)):
+                            errors.append({"index": rest_idx, "input": targets[rest_idx].get("raw"),
+                                           "status_code": 503, "reason": "no_eligible_account"})
+                        break
+                elif stop_status is not None:
+                    last_error_status = stop_status
+                    for rest_idx in range(idx, len(targets)):
+                        errors.append({"index": rest_idx, "input": targets[rest_idx].get("raw"),
+                                       "status_code": stop_status, "reason": "account_rests"})
+                    break
                 resolved_username = await self._resolve_target_username(
                     target=target,
                 )
@@ -332,6 +365,7 @@ class ApiEngine:
 
                 url = self._resolve_user_lookup_url(manifest)
                 params = self._build_user_lookup_params(resolved_username, manifest)
+                await limiter.acquire()
                 data, status_code, headers, text_snippet = await self._graphql_get(
                     url=url,
                     params=params,
@@ -339,6 +373,9 @@ class ApiEngine:
                     session=active_session,
                     account_context=leased_account,
                 )
+                requests_sent += 1
+                last_headers = headers or last_headers
+                stop_status = self._account_stop_status(status_code, headers)
                 if status_code != 200 or data is None:
                     last_error_status = status_code
                     errors.append(
@@ -416,17 +453,90 @@ class ApiEngine:
                 },
             }
         finally:
-            if owns_session and active_session is not None:
-                if builder is not None and hasattr(builder, "close"):
-                    await self._maybe_await(builder.close(active_session))
-                else:
-                    await self._close_session(active_session)
-            if lease_id and self.accounts_repo is not None and hasattr(self.accounts_repo, "release"):
-                release_set = {}
-                release_inc = {"daily_requests": max(1, len(targets))}
-                await self._maybe_await(self.accounts_repo.release(lease_id, fields_to_set=release_set, fields_to_inc=release_inc))
+            if owns_session:
+                await self._release_profile_lease(
+                    lease_id, stop_status or 200, last_headers, requests_sent, session=active_session, builder=builder
+                )
+            elif lease_id and self.accounts_repo is not None and hasattr(self.accounts_repo, "release"):
+                await self._maybe_await(
+                    self.accounts_repo.release(lease_id, fields_to_set={}, fields_to_inc={"daily_requests": requests_sent})
+                )
 
-    async def get_profile_tweets(self, request, on_tweets_page: Optional[Any] = None):
+    def _profile_window_limit(self) -> int:
+        # X allows 150 profile requests in a window for each account (measured 2026-09-07); a margin of 5.
+        try:
+            return max(1, int(_cfg(self.config, "profile_window_request_limit", 145)))
+        except Exception:
+            return 145
+
+    def _account_limiter(self, capacity: int) -> TokenBucketLimiter:
+        """The pace of one lease: the window of X, and the floor between two requests."""
+        try:
+            window_s = max(1.0, float(_cfg(self.config, "rate_limit_window_s", 900.0)))
+        except Exception:
+            window_s = 900.0
+        try:
+            min_delay_s = max(0.0, float(_cfg(self.config, "min_delay_s", 0.0)))
+        except Exception:
+            min_delay_s = 0.0
+        return TokenBucketLimiter(capacity=capacity, refill_window_s=window_s, min_delay_s=min_delay_s)
+
+    def _account_stop_status(self, status_code: Any, headers: Optional[dict[str, Any]]) -> Optional[int]:
+        """The status that ends the use of an account for this request, or None when it can continue.
+
+        A 429, an auth error, a lock or a refused search names the account. A 200 with the remaining count at the
+        margin ends it too, because the next request would get the 429 and lose its answer.
+        """
+        try:
+            status = int(status_code or 0)
+        except Exception:
+            return None
+        if status in (401, 403, 423, 429, SEARCH_REFUSED_STATUS):
+            return status
+        if status == 200:
+            remaining = parse_rate_limit_remaining(headers)
+            margin = int(_cfg(self.config, "rate_limit_min_remaining", 2) or 0)
+            if remaining is not None and remaining <= margin:
+                return 429
+        return None
+
+    async def _release_profile_lease(
+        self,
+        lease_id: Optional[str],
+        status: int,
+        headers: Optional[dict[str, Any]],
+        requests_sent: int,
+        *,
+        session: Any,
+        builder: Any,
+    ) -> None:
+        """Close the session and release the lease with the cooldown of its last status and its real usage."""
+        if session is not None:
+            try:
+                if builder is not None and hasattr(builder, "close"):
+                    await self._maybe_await(builder.close(session))
+                else:
+                    await self._close_session(session)
+            except Exception:
+                pass
+        if not lease_id or self.accounts_repo is None or not hasattr(self.accounts_repo, "release"):
+            return
+        next_status, available_til, reason = compute_cooldown(int(status or 200), headers, self.config)
+        fields_to_set: dict[str, Any] = {
+            "status": int(next_status),
+            "available_til": float(available_til),
+            "cooldown_reason": reason,
+            "last_error_code": None if int(status or 200) == 200 else int(status),
+        }
+        await self._maybe_await(
+            self.accounts_repo.release(
+                lease_id, fields_to_set=fields_to_set, fields_to_inc={"daily_requests": max(0, requests_sent)}
+            )
+        )
+
+    async def get_profile_tweets(
+        self, request, on_tweets_page: Optional[Any] = None, *, keep_tweets: bool = True
+    ):
         timeline_request = self._coerce_profile_timeline_request(request)
         manifest = await self.manifest_provider.get_manifest()
         targets = self._collect_profile_timeline_targets(timeline_request)
@@ -465,8 +575,10 @@ class ApiEngine:
                 max_account_switches = configured_switches
 
         resume_cursors = self._normalize_resume_cursors(timeline_request.initial_cursors)
-        collected_tweets: list[TweetRecord] = []
+        # A streamed run counts its tweets and holds none: the caller receives each page through on_tweets_page.
+        collected_tweets: Any = [] if keep_tweets else CountingSink()
         seen_tweet_ids: set[str] = set()
+        failed_statuses: list[int] = []
         tasks_done = 0
         tasks_failed = 0
         retries = 0
@@ -517,6 +629,8 @@ class ApiEngine:
             empty_pages_count = 0
             account_switches = 0
             last_status = 200
+            last_headers: Optional[dict[str, Any]] = None
+            account_limiter: Optional[TokenBucketLimiter] = None
 
             active_session = None
             leased_account: Optional[dict[str, Any]] = None
@@ -560,8 +674,13 @@ class ApiEngine:
                                 logger.warning("Profile timeline request failed: no eligible account could be leased")
                                 break
 
+                    if account_limiter is None:
+                        # The timeline path had no limiter: its pages left at wire speed.
+                        account_limiter = self._account_limiter(self._profile_window_limit())
+
                     if not user_id:
                         lookup_params = self._build_user_lookup_params(username, manifest)
+                        await account_limiter.acquire()
                         lookup_data, lookup_status, lookup_headers, lookup_snippet = await self._graphql_get(
                             url=user_lookup_url,
                             params=lookup_params,
@@ -588,8 +707,11 @@ class ApiEngine:
                                     builder=builder,
                                     lease_id=lease_id,
                                     status_code=last_status,
+                                    headers=lookup_headers,
+                                    use_cooldown=True,
                                 )
                                 active_session = None
+                                account_limiter = None
                                 leased_account = None
                                 lease_id = None
                                 builder = None
@@ -631,6 +753,7 @@ class ApiEngine:
                         runtime_hints=None,
                         **builder_kwargs,
                     )
+                    await account_limiter.acquire()
                     data, status_code, _headers, _snippet = await self._graphql_get(
                         url=timeline_url,
                         params=timeline_params,
@@ -640,6 +763,7 @@ class ApiEngine:
                     )
 
                     last_status = int(status_code)
+                    last_headers = _headers or last_headers
                     if status_code != 200 or data is None:
                         if self.accounts_repo is not None and lease_id and hasattr(self.accounts_repo, "record_usage"):
                             await self._maybe_await(self.accounts_repo.record_usage(lease_id, pages=1, tweets=0))
@@ -658,8 +782,11 @@ class ApiEngine:
                                 builder=builder,
                                 lease_id=lease_id,
                                 status_code=last_status,
+                                headers=last_headers,
+                                use_cooldown=True,
                             )
                             active_session = None
+                            account_limiter = None
                             leased_account = None
                             lease_id = None
                             builder = None
@@ -710,11 +837,36 @@ class ApiEngine:
                     )
 
                     target_pages += 1
+                    daily_cap_reached = False
                     if self.accounts_repo is not None and lease_id and hasattr(self.accounts_repo, "record_usage"):
-                        await self._maybe_await(self.accounts_repo.record_usage(lease_id, pages=1, tweets=unique_added))
+                        has_budget = await self._maybe_await(
+                            self.accounts_repo.record_usage(lease_id, pages=1, tweets=unique_added)
+                        )
+                        daily_cap_reached = has_budget is False
                     cursor = next_cursor
                     if limit_reached:
                         break
+                    if (
+                        next_cursor
+                        and (daily_cap_reached or self._account_stop_status(200, last_headers) == 429)
+                        and lease_id
+                        and cursor_handoff
+                        and account_switches < max_account_switches
+                    ):
+                        # The window or the daily cap of this account ends: it rests, and the cursor moves on.
+                        account_switches += 1
+                        await self._close_profile_timeline_session(
+                            session=active_session,
+                            builder=builder,
+                            lease_id=lease_id,
+                            status_code=200,
+                            headers=last_headers,
+                            use_cooldown=True,
+                            effective_status_code=200 if daily_cap_reached else 429,
+                        )
+                        active_session, leased_account, lease_id, builder = None, None, None, None
+                        account_limiter = None
+                        continue
                     if per_profile_limit is not None and target_tweets >= per_profile_limit:
                         break
                     if empty_pages_count >= max_empty_pages:
@@ -744,12 +896,16 @@ class ApiEngine:
                     tasks_done += 1
                 else:
                     tasks_failed += 1
+                    failed_statuses.append(int(last_status))
             finally:
                 await self._close_profile_timeline_session(
                     session=active_session,
                     builder=builder,
                     lease_id=lease_id,
                     status_code=last_status,
+                    headers=last_headers,
+                    use_cooldown=True,
+                    effective_status_code=effective_status_with_rate_limit_headers(last_status, last_headers),
                 )
 
         stats = RunStats(
@@ -759,7 +915,18 @@ class ApiEngine:
             tasks_failed=tasks_failed,
             retries=retries,
         )
-        completed = not exhausted_accounts and not limit_reached and not resume_cursors
+        completed = (
+            not exhausted_accounts and not limit_reached and not resume_cursors and not failed_statuses
+        )
+        # The status lets the client tell "this profile has no tweets" from "X refused every target".
+        if len(collected_tweets) > 0:
+            status_code = 200
+        elif exhausted_accounts:
+            status_code = 503
+        elif failed_statuses:
+            status_code = failed_statuses[-1]
+        else:
+            status_code = 200
 
         logger.info(
             "Profile timeline request finished targets=%s tweets=%s completed=%s limit_reached=%s resumable_targets=%s",
@@ -770,13 +937,17 @@ class ApiEngine:
             len(resume_cursors),
         )
         return {
-            "result": SearchResult(tweets=collected_tweets, stats=stats),
+            "result": SearchResult(tweets=collected_tweets if keep_tweets else [], stats=stats),
             "resume_cursors": resume_cursors,
             "completed": completed,
             "limit_reached": limit_reached,
+            "status_code": status_code,
+            "detail": "No eligible account available" if status_code == 503 else "",
         }
 
-    async def get_follows(self, request, on_follows_page: Optional[Any] = None):
+    async def get_follows(
+        self, request, on_follows_page: Optional[Any] = None, *, keep_follows: bool = True
+    ):
         follows_request = self._coerce_follows_request(request)
         manifest = await self.manifest_provider.get_manifest()
         targets = self._collect_follows_targets(follows_request)
@@ -849,7 +1020,8 @@ class ApiEngine:
         timeout_s = int(getattr(manifest, "timeout_s", 20) or 20)
         resume_cursors = self._normalize_resume_cursors(follows_request.initial_cursors)
 
-        collected_follows: list[dict[str, Any]] = []
+        # A streamed run counts its rows and holds none: the caller receives each page through on_follows_page.
+        collected_follows: Any = [] if keep_follows else CountingSink()
         tasks_done = 0
         tasks_failed = 0
         retries = 0
@@ -1166,18 +1338,26 @@ class ApiEngine:
                     )
 
                     target_pages += 1
+                    daily_cap_reached = False
                     if self.accounts_repo is not None and lease_id and hasattr(self.accounts_repo, "record_usage"):
-                        await self._maybe_await(self.accounts_repo.record_usage(lease_id, pages=1, tweets=unique_added))
+                        has_budget = await self._maybe_await(
+                            self.accounts_repo.record_usage(lease_id, pages=1, tweets=unique_added)
+                        )
+                        daily_cap_reached = has_budget is False
                     cursor = next_cursor
                     if limit_reached:
                         break
                     if per_profile_limit is not None and target_items >= per_profile_limit:
                         break
-                    if preemptive_page_rate_limited:
+                    if preemptive_page_rate_limited or daily_cap_reached:
                         if not next_cursor:
                             target_done = True
                             break
-                        if cursor_handoff and self._is_handoff_eligible_status(last_effective_status) and account_switches < max_account_switches:
+                        if (
+                            cursor_handoff
+                            and (daily_cap_reached or self._is_handoff_eligible_status(last_effective_status))
+                            and account_switches < max_account_switches
+                        ):
                             retries += 1
                             account_switches += 1
                             logger.info(
@@ -1278,8 +1458,9 @@ class ApiEngine:
             len(resume_cursors),
         )
         return {
-            "follows": collected_follows,
+            "follows": collected_follows if keep_follows else [],
             "status_code": status_code,
+            "detail": "No eligible account available" if exhausted_accounts and not collected_follows else "",
             "meta": {
                 "requested": len(targets),
                 "resolved_targets": tasks_done,
@@ -2084,7 +2265,7 @@ class ApiEngine:
 
     @staticmethod
     def _is_handoff_eligible_status(status_code: int) -> bool:
-        if status_code in {401, 403, 429, JSON_DECODE_STATUS, NETWORK_ERROR_STATUS}:
+        if status_code in {401, 403, 423, 429, JSON_DECODE_STATUS, NETWORK_ERROR_STATUS}:
             return True
         return 500 <= int(status_code or 0) < 600
 
@@ -2150,6 +2331,63 @@ class ApiEngine:
         if status == 200 and data is not None:
             return True
         return None
+
+    async def show_sensitive_content(self, account, *, session=None) -> bool:
+        """Turn off "Hide sensitive content" in the search settings of the account. True when X accepted it.
+
+        An account hides sensitive posts from its search and from the replies of a tweet. Measured 2026-11-17: with
+        the filter on, a search of 2 pages returned 15 posts; with it off, 40 posts, and a thread gave 6 more
+        replies. This writes a setting of the user's account, so it runs only with `show_sensitive_content=True`.
+        X refuses the write with code 64 for a restricted account, which still reads tweets: a refusal changes nothing.
+        """
+        from .account_session import _cookies_to_dict, _normalize_cookies_payload
+
+        raw_cookies = (account.get("cookies_json") or account.get("cookies")) if isinstance(account, dict) else None
+        cookies = _cookies_to_dict(_normalize_cookies_payload(raw_cookies))
+        twid = str(cookies.get("twid") or "").replace("%3D", "=").strip('"')
+        user_id = twid.split("=", 1)[1] if twid.startswith("u=") else ""
+        if not user_id.isdigit():
+            logger.info("Sensitive setting skipped for account=%s: no twid cookie", self._account_label(account))
+            return False
+        url = SEARCH_SAFETY_URL.format(user_id=user_id)
+        status = 0
+        try:
+            tx_id = await self._build_transaction_id(method="POST", url=url)
+            poster = getattr(session, "post")
+            kwargs: dict[str, Any] = {"json": {"optInFiltering": False, "optInBlocking": True}, "timeout": 20}
+            if tx_id:
+                kwargs["headers"] = {"X-Client-Transaction-Id": tx_id}
+            result = poster(url, **kwargs)
+            response = await result if inspect.isawaitable(result) else result
+            status = int(getattr(response, "status_code", 0) or 0)
+        except Exception as exc:
+            logger.info("Sensitive setting failed for account=%s: %s", self._account_label(account), exc)
+        logger.info("Sensitive setting account=%s status=%s", self._account_label(account), status)
+        return status == 200
+
+    async def account_state(self, account, *, session=None) -> Optional[str]:
+        """"suspended" or "active", from the answer of X to verify_credentials, or None when it does not say.
+
+        The self-lookup cannot see a suspension: X still shows a suspended user its own profile, so a suspended
+        account passed `probe_account_alive` and came back after each short cooldown. verify_credentials carries
+        `"suspended": true` (captured 2026-11-21, tests/fixtures/verify_credentials_suspended_real.json).
+        """
+        url = str(_cfg(self.config, "verify_credentials_url", VERIFY_CREDENTIALS_URL))
+        headers = {"sec-fetch-site": "same-site", "Origin": "https://x.com"}
+        try:
+            tx_id = await self._build_transaction_id(method="GET", url=url)
+            if tx_id:
+                headers["X-Client-Transaction-Id"] = tx_id
+            response = await self._session_get(session, url, timeout=20, headers=headers)
+            if int(getattr(response, "status_code", 0) or 0) != 200:
+                return None
+            data = await self._response_json(response)
+        except Exception as exc:
+            logger.info("verify_credentials failed for account=%s: %s", self._account_label(account), exc)
+            return None
+        if not isinstance(data, dict) or "suspended" not in data:
+            return None
+        return "suspended" if data.get("suspended") else "active"
 
     def _resolve_operation_url(self, manifest, operation: str) -> str:
         default_query_id, default_endpoint = _OPERATION_DEFAULTS[operation]
@@ -2832,8 +3070,13 @@ class ApiEngine:
         runtime_hints: Optional[dict[str, Optional[int]]] = None,
     ) -> dict[str, str]:
         variables = self._build_variables(request, cursor, runtime_hints=runtime_hints)
+        # Only the switches of SearchTimeline itself when the manifest holds them (a live scrape): features_for
+        # adds the switches of every other operation, which the web client never sends with a search.
+        own_switches = (getattr(manifest, "operation_features", None) or {}).get("search_timeline")
         features_payload = (
-            manifest.features_for("search_timeline")
+            own_switches
+            if own_switches
+            else manifest.features_for("search_timeline")
             if hasattr(manifest, "features_for")
             else (manifest.features or {})
         )
@@ -2883,6 +3126,8 @@ class ApiEngine:
             "querySource": "typed_query",
             "product": product,
             "withGrokTranslatedBio": False,
+            # The web client sends it after withGrokTranslatedBio (captured 2026-11-21).
+            "withQuickPromoteEligibilityTweetFields": False,
         }
         if cursor:
             variables["cursor"] = cursor
@@ -2926,6 +3171,24 @@ class ApiEngine:
         return endpoint
 
     @staticmethod
+    def _is_refused_search(payload: dict) -> bool:
+        """True when X answered a search with an error on its timeline and no timeline: a refusal of the account."""
+        errors = payload.get("errors") or []
+        on_timeline = any(
+            isinstance(err, dict)
+            and isinstance(err.get("path"), list)
+            and err["path"][:1] == ["search_by_raw_query"]
+            and err["path"][-1:] == ["timeline"]
+            for err in errors
+        )
+        if not on_timeline:
+            return False
+        data = payload.get("data") or {}
+        search = (data.get("search_by_raw_query") or {}) if isinstance(data, dict) else {}
+        timeline = (search.get("search_timeline") or {}) if isinstance(search, dict) else {}
+        return not (isinstance(timeline, dict) and timeline.get("timeline"))
+
+    @staticmethod
     def _map_graphql_errors_to_status(errors) -> Optional[int]:
         for err in errors or []:
             if not isinstance(err, dict):
@@ -2953,6 +3216,21 @@ class ApiEngine:
                 return 403
         return None
 
+    @staticmethod
+    def _search_page_url(params: dict[str, Any]) -> Optional[str]:
+        """The page of the web client that sends this search: its referer. None when the variables do not parse."""
+        from urllib.parse import quote
+
+        try:
+            variables = json.loads(params.get("variables") or "{}")
+        except Exception:
+            return None
+        raw_query = str(variables.get("rawQuery") or "").strip()
+        if not raw_query:
+            return None
+        tab = "&f=live" if variables.get("product") == "Latest" else ""
+        return f"https://x.com/search?q={quote(raw_query, safe='')}&src=typed_query{tab}"
+
     async def _graphql_get(
         self,
         *,
@@ -2961,6 +3239,7 @@ class ApiEngine:
         timeout_s: int,
         session=None,
         account_context: Optional[dict[str, Any]] = None,
+        referer: Optional[str] = None,
     ):
         active_session = session or self.session_factory()
         owns_session = session is None
@@ -2975,6 +3254,9 @@ class ApiEngine:
             network_attempt = 0
             while True:
                 request_headers: dict[str, str] = {}
+                if referer:
+                    # The web client sends a search from the search page, not from the home page.
+                    request_headers["Referer"] = referer
                 tx_id = await self._build_transaction_id(method="GET", url=url)
                 if tx_id:
                     request_headers["X-Client-Transaction-Id"] = tx_id
@@ -3051,6 +3333,13 @@ class ApiEngine:
 
             if isinstance(payload, dict) and payload.get("errors"):
                 mapped = self._map_graphql_errors_to_status(payload.get("errors"))
+                if mapped is None and self._is_refused_search(payload):
+                    mapped = SEARCH_REFUSED_STATUS
+                    logger.warning(
+                        "X refused the search of account %s (HTTP 200 with no timeline). The account rests, "
+                        "and the interval moves to another account.",
+                        account_label,
+                    )
                 if mapped is not None:
                     if mapped == ACCOUNT_LOCKED_STATUS:
                         logger.warning(
@@ -3463,6 +3752,9 @@ class ApiEngine:
             item_content = (
                 item_obj.get("itemContent") if isinstance(item_obj.get("itemContent"), dict) else {}
             )
+            # X puts an ad inside a module of replies (5 of 42 items of tests/fixtures/tweet_detail_page.json).
+            if item_content.get("promotedMetadata"):
+                continue
             tweet_result = (item_content.get("tweet_results") or {}).get("result")
             if not isinstance(tweet_result, dict) or not tweet_result:
                 continue
@@ -3697,6 +3989,7 @@ class ApiEngine:
                     isinstance(top_result, dict)
                     and top_result
                     and str(top_result.get("__typename") or "") in _TWEET_RESULT_TYPENAMES
+                    and not item_content.get("promotedMetadata")
                 ):
                     candidates.append((entry_id, top_result))
                 candidates.extend(self._iter_module_tweet_results(content))
