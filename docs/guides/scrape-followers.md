@@ -42,6 +42,14 @@ each row names the profile of the list, and the field `type` names the list.
 followers = s.get_followers(["NASA"], limit=100, save=True, save_format="csv", save_name="nasa_followers")
 ```
 
+For a long list, stream the profiles: each one arrives as its page arrives, each page goes to the file at once, and
+the memory stays flat.
+
+```python
+for profile in s.iter_followers(["NASA"], limit=50_000, save=True, save_name="nasa_followers"):
+    print(profile["username"])
+```
+
 Scweet writes `outputs/nasa_followers.csv`. Give each list its own `save_name`: a run adds its rows to the end of
 a file with the same name. From the command line:
 

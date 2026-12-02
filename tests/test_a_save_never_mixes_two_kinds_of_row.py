@@ -66,3 +66,12 @@ def test_a_json_save_of_another_kind_goes_to_its_own_file(tmp_path):
 
     assert sorted(p.name for p in tmp_path.glob("*.json")) == ["NASA.json", "NASA_following.json"]
     assert [r["type"] for r in json.loads((tmp_path / "NASA.json").read_text(encoding="utf-8"))] == ["followers"]
+
+
+def test_a_dot_in_the_name_is_not_an_extension(tmp_path):
+    """`elon.musk` and `elon.dev` both wrote to `elon.csv`: the save dropped the text after the last dot."""
+    s = _client(tmp_path)
+    s._save_output(_TWEETS, "search", "csv", save_name="elon.musk")
+    s._save_output(_TWEETS, "search", "csv", save_name="elon.dev")
+    s._save_output(_TWEETS, "search", "csv", save_name="report.csv")
+    assert sorted(p.name for p in tmp_path.glob("*.csv")) == ["elon.dev.csv", "elon.musk.csv", "report.csv"]

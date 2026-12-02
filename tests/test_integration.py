@@ -42,10 +42,17 @@ _TODAY = "2026-03-20"
 _TEST_USER = "OpenAI"
 
 
+def _live_config(**overrides) -> ScweetConfig:
+    """The config of a live run. SCWEET_LIVE_CONFIG adds settings as JSON, for example a longer gap between two
+    requests for a young account: '{"min_delay_s": 2.5}'."""
+    extra = json.loads(os.environ.get("SCWEET_LIVE_CONFIG") or "{}")
+    return ScweetConfig(**{**extra, **overrides})
+
+
 @pytest.fixture(scope="module")
 def client(tmp_path_factory):
     db_path = str(tmp_path_factory.mktemp("integration") / "state.db")
-    return Scweet(**_creds, db_path=db_path, config=ScweetConfig(manifest_scrape_on_init=True))
+    return Scweet(**_creds, db_path=db_path, config=_live_config(manifest_scrape_on_init=True))
 
 
 # ── Search ──────────────────────────────────────────────────────────────

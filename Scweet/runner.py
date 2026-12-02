@@ -6,6 +6,8 @@ import hashlib
 import inspect
 import json
 import logging
+import re
+import time
 from typing import Any, Optional
 import uuid
 
@@ -29,6 +31,7 @@ from .account_session import fill_proxy_session_placeholder
 from .http_utils import (
     NO_SIGNATURE_CAUSE,
     NO_SIGNATURE_DETAIL,
+    SEARCH_REFUSED_STATUS,
     UNSIGNED_REQUEST_STATUS,
     apply_proxies_to_session,
     normalize_http_proxies,
@@ -36,6 +39,8 @@ from .http_utils import (
 from .limiter import TokenBucketLimiter
 from .models import ProfileTimelineRequest, RunStats, SearchRequest, SearchResult
 from .queue import InMemoryTaskQueue
+from .resume import SearchProgress, load_search_progress
+from .streaming import CountingSink
 from .scheduler import (
     build_tasks_for_intervals,
     narrow_interval,
@@ -45,8 +50,16 @@ from .scheduler import (
 )
 
 _TS_FMT = "%Y-%m-%d_%H:%M:%S_UTC"
+# `since:2024-01-01` or `until:2024-01-01_12:00:00_UTC` inside a raw query.
+_IN_QUERY_BOUND = re.compile(
+    r"(?<![A-Za-z0-9_])(since|until):(\d{4}-\d{2}-\d{2}(?:_\d{2}:\d{2}:\d{2})?(?:_UTC)?)(?=\s|$)",
+    re.IGNORECASE,
+)
 _DATE_FMT = "%Y-%m-%d"
 _AUTH_ERROR_CODES = {401, 403}
+# A status that names the account or its request, and not the interval: a signed 404, a lock, a refused search.
+# The interval retries on another account; before, these statuses failed the interval with 0 retries.
+_MOVE_TO_ANOTHER_ACCOUNT_CODES = {404, 423, SEARCH_REFUSED_STATUS}  # 423 is ACCOUNT_LOCKED_STATUS of api_engine.py
 _TRANSIENT_CODES = {429, 598, 599, UNSIGNED_REQUEST_STATUS}
 _MAX_ERROR_EVENTS = 50
 logger = logging.getLogger(__name__)
@@ -129,6 +142,7 @@ async def _bootstrap_token_async(auth_token: str, timeout_s: int = 30, *, proxy:
 
 class Runner:
     def __init__(self, config, repos, engines, outputs):
+        self._sensitive_setting_done: set[Any] = set()
         self.config = config
         self.outputs = outputs
 
@@ -172,13 +186,21 @@ class Runner:
                 return candidate
         return None
 
-    async def run_search(self, search_request, on_tweets_batch: Optional[Any] = None):
+    async def run_search(
+        self,
+        search_request,
+        on_tweets_batch: Optional[Any] = None,
+        *,
+        keep_tweets: bool = True,
+    ):
+        """Run a search. With ``keep_tweets=False`` the run counts its tweets and holds none: the caller receives
+        each page through ``on_tweets_batch``, and the result carries the stats and an empty list."""
         # Reset per-run repair state to keep repair attempts bounded.
         self._repair_attempted_keys = set()
         self._repair_source_records = None
         self._repair_policy_logged_none = False
 
-        request = self._coerce_search_request(search_request)
+        request = self._lift_query_bounds(self._coerce_search_request(search_request))
         if self.search_engine is None:
             raise EngineError("No search engine available for run_search")
         if self.accounts_repo is None:
@@ -199,12 +221,16 @@ class Runner:
         else:
             query_hash = self._query_hash(hash_payload)
 
+        # Every search keeps a checkpoint, not only one with resume=True: the first run of an interrupted search is
+        # the one that has to write it.
         resume_checkpoint_enabled = bool(
-            request.resume
-            and query_hash
-            and self.resume_repo is not None
-            and hasattr(self.resume_repo, "save_checkpoint")
+            query_hash and self.resume_repo is not None and hasattr(self.resume_repo, "save_checkpoint")
         )
+        resumed = load_search_progress(self.resume_repo, query_hash) if (request.resume and query_hash) else None
+        if resumed and resumed.get("intervals"):
+            base_query["since"] = resumed.get("since") or base_query["since"]
+            base_query["until"] = resumed.get("until") or base_query["until"]
+            logger.info("Resuming %d open intervals of the interrupted search", len(resumed["intervals"]))
 
         _q_display = str(base_query.get("search_query") or "")[:80]
         _since_display = base_query["since"][:10] if base_query.get("since") else "?"
@@ -220,7 +246,7 @@ class Runner:
 
         run_id = str(uuid.uuid4())
         stats = RunStats(tweets_count=0, tasks_total=0, tasks_done=0, tasks_failed=0, retries=0)
-        collected_tweets: list[Any] = []
+        collected_tweets: Any = [] if keep_tweets else CountingSink()
         queue: Optional[InMemoryTaskQueue] = None
         workers: list[asyncio.Task] = []
         worker_results: list[Any] = []
@@ -232,6 +258,7 @@ class Runner:
         handed_off_lease_ids: set[str] = set()
         error_events: list[dict[str, Any]] = []
         error_lock = asyncio.Lock()
+        progress: Optional[SearchProgress] = None
 
         try:
             if self.runs_repo is not None and hasattr(self.runs_repo, "create_run"):
@@ -272,52 +299,78 @@ class Runner:
                     account.get("lease_id"),
                 )
 
-            # At least one interval per account; split_time_intervals caps the count at the floor.
-            effective_splits = max(n_intervals, len(accounts))
-            intervals = split_time_intervals(
-                base_query["since"],
-                base_query["until"],
-                effective_splits,
-                min_interval_s,
-            )
             priority = int(_cfg(self.config, "priority", 1))
-            tasks = build_tasks_for_intervals(base_query, run_id, priority, intervals)
-            if request.initial_cursor and tasks:
-                first_query = tasks[0].setdefault("query", {})
-                first_query["cursor"] = request.initial_cursor
+            if resumed and resumed.get("intervals"):
+                # The open intervals of the interrupted run, each from its own cursor.
+                open_intervals = resumed["intervals"]
+                tasks = build_tasks_for_intervals(
+                    base_query, run_id, priority, [(i["since"], i["until"]) for i in open_intervals]
+                )
+                for task, interval in zip(tasks, open_intervals):
+                    if interval.get("cursor"):
+                        task.setdefault("query", {})["cursor"] = interval["cursor"]
+            else:
+                # At least one interval per account; split_time_intervals caps the count at the floor.
+                effective_splits = max(n_intervals, len(accounts))
+                intervals = split_time_intervals(
+                    base_query["since"],
+                    base_query["until"],
+                    effective_splits,
+                    min_interval_s,
+                )
+                tasks = build_tasks_for_intervals(base_query, run_id, priority, intervals)
+                if request.initial_cursor and tasks:
+                    first_query = tasks[0].setdefault("query", {})
+                    first_query["cursor"] = request.initial_cursor
             stats.tasks_total = len(tasks)
+            if resume_checkpoint_enabled:
+                progress = SearchProgress(self.resume_repo, query_hash, base_query["since"], base_query["until"])
+                progress.add(tasks)
+                progress.save()
 
             queue = self.queue_cls(stop_event=global_stop_event)
             await queue.enqueue(tasks)
 
             seen_tweet_ids: set[str] = set()
-            for idx, account in enumerate(accounts):
+
+            def spawn_worker(account: dict[str, Any]) -> asyncio.Task:
                 lease_id = str(account.get("lease_id") or "").strip()
                 if lease_id:
+                    leased_accounts[lease_id] = account
                     handed_off_lease_ids.add(lease_id)
-                workers.append(
-                    asyncio.create_task(
-                        self._run_worker_with_heartbeat(
-                            worker_id=f"acct:{idx}",
-                            account=account,
-                            queue=queue,
-                            stats=stats,
-                            stats_lock=stats_lock,
-                            tweets_out=collected_tweets,
-                            seen_tweet_ids=seen_tweet_ids,
-                            query_hash=query_hash,
-                            checkpoint_enabled=resume_checkpoint_enabled,
-                            global_limit=global_limit,
-                            stop_event=global_stop_event,
-                            error_events=error_events,
-                            error_lock=error_lock,
-                            on_tweets_batch=on_tweets_batch,
-                            callback_lock=callback_lock,
-                        )
+                worker = asyncio.create_task(
+                    self._run_worker_with_heartbeat(
+                        worker_id=f"acct:{len(workers)}",
+                        account=account,
+                        queue=queue,
+                        stats=stats,
+                        stats_lock=stats_lock,
+                        tweets_out=collected_tweets,
+                        seen_tweet_ids=seen_tweet_ids,
+                        query_hash=query_hash,
+                        progress=progress,
+                        global_limit=global_limit,
+                        stop_event=global_stop_event,
+                        error_events=error_events,
+                        error_lock=error_lock,
+                        on_tweets_batch=on_tweets_batch,
+                        callback_lock=callback_lock,
                     )
                 )
+                workers.append(worker)
+                return worker
 
-            worker_results = list(await asyncio.gather(*workers, return_exceptions=True))
+            for account in accounts:
+                spawn_worker(account)
+
+            worker_results = await self._supervise_workers(
+                workers=list(workers),
+                spawn_worker=spawn_worker,
+                queue=queue,
+                stop_event=global_stop_event,
+                concurrency=concurrency,
+                run_id=run_id,
+            )
         except BaseException as exc:
             failure = exc
         finally:
@@ -377,7 +430,130 @@ class Runner:
             )
             raise self._classify_run_failure(summary, error_events=error_events)
 
-        return SearchResult(tweets=collected_tweets, stats=stats)
+        return SearchResult(tweets=collected_tweets if keep_tweets else [], stats=stats)
+
+    def _ramp_stage(self, account: dict[str, Any]) -> Optional[tuple[float, int, float, float]]:
+        """The ramp stage of a young account, or None when the ramp is off or the account is past its last stage."""
+        if not bool(_cfg(self.config, "young_account_ramp", False)):
+            return None
+        try:
+            first_used_at = float(account.get("first_used_at") or 0.0)
+        except Exception:
+            return None
+        if first_used_at <= 0:
+            return None
+        age_h = (time.time() - first_used_at) / 3600.0
+        for stage in _cfg(self.config, "young_account_ramp_stages", []) or []:
+            if age_h < float(stage[0]):
+                return (float(stage[0]), int(stage[1]), float(stage[2]), float(stage[3]))
+        return None
+
+    async def _supervise_workers(
+        self,
+        *,
+        workers: list[asyncio.Task],
+        spawn_worker: Any,
+        queue: InMemoryTaskQueue,
+        stop_event: asyncio.Event,
+        concurrency: int,
+        run_id: Optional[str],
+    ) -> list[Any]:
+        """Keep the run alive while it has work: replace each worker that leaves, and wait for a cooldown.
+
+        A worker leaves at the rate-limit margin of its account and after an error. X allows 50 search requests
+        in 15 minutes for each account (measured 2026-08-31), so a run that never replaced a worker ended at the
+        first window: one account and a limit of 5,000 gave 960 tweets and no error. While tasks remain, this loop
+        leases a free account for each missing worker. When no worker runs and no account is free, it waits for
+        the earliest account that rests for the rate limit, up to `run_wait_max_s`, and logs when it returns.
+
+        It does not wait for an account that rests after a network or an auth failure. Without a network, every
+        account rests 120 s after each failure, and a wait there turned an error of a few seconds into one of six
+        minutes.
+        """
+        wait_max_s = max(0.0, float(_cfg(self.config, "run_wait_max_s", 1200.0)))
+        poll_s = max(0.5, float(_cfg(self.config, "pool_wait_poll_s", 5.0)))
+        results: list[Any] = []
+        active: set[asyncio.Task] = set(workers)
+        waited_s = 0.0
+        wait_logged = False
+        # A queue class without has_work keeps the old rule: the run ends when its first workers end.
+        has_work = getattr(queue, "has_work", None) or (lambda: False)
+
+        def collect(done: set[asyncio.Task]) -> None:
+            for task in done:
+                if task.cancelled():
+                    results.append(asyncio.CancelledError())
+                elif task.exception() is not None:
+                    results.append(task.exception())
+                else:
+                    results.append(task.result())
+
+        while True:
+            work_left = not stop_event.is_set() and has_work()
+            if active:
+                # Poll while a worker slot is free and work remains, so an account that returns from its
+                # cooldown joins the run; otherwise sleep until a worker ends.
+                timeout = poll_s if (work_left and len(active) < concurrency) else None
+                done, active = await asyncio.wait(active, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+                collect(done)
+                work_left = not stop_event.is_set() and has_work()
+            if not work_left:
+                if active:
+                    continue
+                return results
+            if len(active) >= concurrency:
+                continue
+
+            accounts = list(
+                await _maybe_await(
+                    self.accounts_repo.acquire_leases(concurrency - len(active), run_id=run_id, worker_id_prefix="w")
+                )
+                or []
+            )
+            if accounts:
+                for account in accounts:
+                    logger.info("Account leased username=%s", account.get("username"))
+                    active.add(spawn_worker(account))
+                waited_s = 0.0
+                wait_logged = False
+                continue
+            if active:
+                continue
+
+            next_at = None
+            if hasattr(self.accounts_repo, "next_available_at"):
+                try:
+                    next_at = await _maybe_await(
+                        self.accounts_repo.next_available_at(cooldown_reasons=("rate_limit",))
+                    )
+                except Exception:
+                    next_at = None
+            remaining_s = wait_max_s - waited_s
+            if next_at is None:
+                return results
+            if next_at - time.time() > remaining_s:
+                logger.warning(
+                    "Every account rests until %s, beyond run_wait_max_s (%.0fs). The run stops with work left.",
+                    time.strftime("%H:%M:%S", time.localtime(next_at)),
+                    wait_max_s,
+                )
+                return results
+            if remaining_s <= 0:
+                logger.warning(
+                    "No account returned within run_wait_max_s (%.0fs). The run stops with work left.", wait_max_s
+                )
+                return results
+            if not wait_logged:
+                when = time.strftime("%H:%M:%S", time.localtime(next_at))
+                logger.info(
+                    "Every account rests (X allows 50 searches in 15 minutes for each account). "
+                    "The run continues when the next account returns, at %s.",
+                    when,
+                )
+                wait_logged = True
+            sleep_s = min(poll_s, remaining_s)
+            await asyncio.sleep(sleep_s)
+            waited_s += sleep_s
 
     def _runtime_options_for_bootstrap(self) -> dict[str, Any]:
         return {
@@ -407,6 +583,15 @@ class Runner:
             )
             if accounts or waited >= max_wait:
                 return accounts
+            if waited == 0.0 and hasattr(self.accounts_repo, "next_available_at"):
+                # Do not wait for an account that cannot return in time: with no usable account at all, a new
+                # user waited 120 s for the error.
+                try:
+                    next_at = await _maybe_await(self.accounts_repo.next_available_at())
+                except Exception:
+                    next_at = time.time()
+                if next_at is None or next_at - time.time() > max_wait:
+                    return accounts
             sleep_s = min(poll_s, max_wait - waited)
             logger.info(
                 "No eligible account now. Waiting %.0fs for a cooldown to expire (waited %.0f of %.0f).",
@@ -551,15 +736,23 @@ class Runner:
             return await _maybe_await(get_profiles_fn(profile_request, on_profiles_batch=on_profiles_batch))
         return await _maybe_await(get_profiles_fn(profile_request))
 
-    async def run_profile_tweets(self, profile_timeline_request, on_tweets_page: Optional[Any] = None):
+    async def run_profile_tweets(
+        self,
+        profile_timeline_request,
+        on_tweets_page: Optional[Any] = None,
+        *,
+        keep_tweets: bool = True,
+    ):
         if self.profile_timeline_engine is None:
             raise EngineError("No engine available for run_profile_tweets")
         request = self._coerce_profile_timeline_request(profile_timeline_request)
         get_profile_tweets_fn = self.profile_timeline_engine.get_profile_tweets
+        kwargs: dict[str, Any] = {}
         if self._supports_kwarg(get_profile_tweets_fn, "on_tweets_page"):
-            response = await _maybe_await(get_profile_tweets_fn(request, on_tweets_page=on_tweets_page))
-        else:
-            response = await _maybe_await(get_profile_tweets_fn(request))
+            kwargs["on_tweets_page"] = on_tweets_page
+        if not keep_tweets and self._supports_kwarg(get_profile_tweets_fn, "keep_tweets"):
+            kwargs["keep_tweets"] = False
+        response = await _maybe_await(get_profile_tweets_fn(request, **kwargs))
         if isinstance(response, dict):
             payload = dict(response)
             result_obj = payload.get("result")
@@ -581,13 +774,22 @@ class Runner:
             "limit_reached": False,
         }
 
-    async def run_follows(self, follows_request, on_follows_page: Optional[Any] = None):
+    async def run_follows(
+        self,
+        follows_request,
+        on_follows_page: Optional[Any] = None,
+        *,
+        keep_follows: bool = True,
+    ):
         if self.follows_engine is None:
             raise EngineError("No engine available for run_follows")
         get_follows_fn = self.follows_engine.get_follows
+        kwargs: dict[str, Any] = {}
         if self._supports_kwarg(get_follows_fn, "on_follows_page"):
-            return await _maybe_await(get_follows_fn(follows_request, on_follows_page=on_follows_page))
-        return await _maybe_await(get_follows_fn(follows_request))
+            kwargs["on_follows_page"] = on_follows_page
+        if not keep_follows and self._supports_kwarg(get_follows_fn, "keep_follows"):
+            kwargs["keep_follows"] = False
+        return await _maybe_await(get_follows_fn(follows_request, **kwargs))
 
     async def run_tweet_info(self, tweet_lookup_request):
         if self.tweet_lookup_engine is None:
@@ -630,7 +832,7 @@ class Runner:
         tweets_out: list[Any],
         seen_tweet_ids: set[str],
         query_hash: Optional[str] = None,
-        checkpoint_enabled: bool = False,
+        progress: Optional[SearchProgress] = None,
         global_limit: Optional[int] = None,
         stop_event: Optional[asyncio.Event] = None,
         error_events: Optional[list[dict[str, Any]]] = None,
@@ -679,7 +881,7 @@ class Runner:
                 tweets_out=tweets_out,
                 seen_tweet_ids=seen_tweet_ids,
                 query_hash=query_hash,
-                checkpoint_enabled=checkpoint_enabled,
+                progress=progress,
                 global_limit=global_limit,
                 stop_event=stop_event,
                 error_events=error_events,
@@ -804,7 +1006,7 @@ class Runner:
         tweets_out: list[Any],
         seen_tweet_ids: set[str],
         query_hash: Optional[str] = None,
-        checkpoint_enabled: bool = False,
+        progress: Optional[SearchProgress] = None,
         global_limit: Optional[int] = None,
         stop_event: Optional[asyncio.Event] = None,
         error_events: Optional[list[dict[str, Any]]] = None,
@@ -823,6 +1025,24 @@ class Runner:
         rate_limit_min_remaining = int(_cfg(self.config, "rate_limit_min_remaining", 2))
         min_delay_s = float(_cfg(self.config, "min_delay_s", 0.0))
         api_page_size = max(1, min(int(_cfg(self.config, "api_page_size", 20)), 100))
+        # A young account searches at the stage of its age: a share of the window, a page cap for the day, and a
+        # longer gap between two requests. Off unless `young_account_ramp` is on.
+        stage = self._ramp_stage(account)
+        young_window_cap: Optional[int] = None
+        young_daily_cap: Optional[int] = None
+        young_stage_spent = False
+        used_today = 0
+        window_requests = 0
+        if stage is not None:
+            _hours, young_daily_cap, share, gap_s = stage
+            young_window_cap = max(1, int(window_request_limit * share))
+            min_delay_s = max(min_delay_s, gap_s)
+            if str(account.get("last_reset_date") or "") == time.strftime("%Y-%m-%d", time.gmtime()):
+                used_today = int(account.get("daily_requests") or 0)
+            logger.info(
+                "Young account %s: %d of %d requests in a window, %d pages today (%d used)",
+                account.get("username"), young_window_cap, window_request_limit, young_daily_cap, used_today,
+            )
         limiter = TokenBucketLimiter(
             capacity=window_request_limit,
             refill_window_s=rate_limit_window_s,
@@ -903,6 +1123,18 @@ class Runner:
                         account_status,
                     )
                     return
+                if (
+                    bool(_cfg(self.config, "show_sensitive_content", False))
+                    and account_session is not None
+                    and hasattr(self.search_engine, "show_sensitive_content")
+                    and account.get("username") not in self._sensitive_setting_done
+                ):
+                    # Once for each account and process: X keeps the setting on the account.
+                    self._sensitive_setting_done.add(account.get("username"))
+                    try:
+                        await self.search_engine.show_sensitive_content(account, session=account_session)
+                    except Exception:
+                        pass
                 logger.info(
                     "Account session ready username=%s cookie_count=%s session_mode=%s",
                     account.get("username"),
@@ -929,8 +1161,19 @@ class Runner:
                         url=proxy_check_url,
                         timeout_s=proxy_check_timeout_s,
                     )
+                    if not ok and status != 407:
+                        # One timeout of the exit ended a live run on 2026-12-02 with 0 tweets, and the next
+                        # requests of that exit answered. A wrong password (407) does not repair itself.
+                        await asyncio.sleep(1.0)
+                        ok, status, detail = await self._proxy_smoke_check(
+                            proxy=account_proxy,
+                            url=proxy_check_url,
+                            timeout_s=proxy_check_timeout_s,
+                        )
                     if not ok:
-                        account_status = int(status or 599)
+                        # The account rests as after a network failure, whatever the status of the check: with no
+                        # cooldown (a 407 has none), the run leased the same account again at once, for ever.
+                        account_status = 599
                         await _append_error_event(
                             error_events,
                             error_lock,
@@ -939,7 +1182,7 @@ class Runner:
                                 "username": account.get("username"),
                                 "account_id": account.get("id"),
                                 "lease_id": lease_id,
-                                "status_code": account_status,
+                                "status_code": int(status or 599),
                                 "detail": _truncate(detail),
                                 "url": proxy_check_url,
                             },
@@ -957,6 +1200,13 @@ class Runner:
             while True:
                 task = await queue.lease(worker_id)
                 if task is None:
+                    break
+
+                if young_daily_cap is not None and used_today >= young_daily_cap:
+                    # The stage of the day is spent before this request: the task goes back, unchanged, for another
+                    # account, and this account rests until the next UTC day.
+                    await queue.enqueue([task])
+                    young_stage_spent = True
                     break
 
                 if global_limit is not None:
@@ -1017,13 +1267,23 @@ class Runner:
                     and remaining is not None
                     and remaining <= rate_limit_min_remaining
                 )
+                if young_window_cap is not None and raw_status_code == 200:
+                    window_requests += 1
+                    used_today += 1
+                    # The share of the window of a young account is spent: it rests until the reset of X.
+                    preemptive_rate_limited = preemptive_rate_limited or window_requests >= young_window_cap
                 next_cursor = (response or {}).get("cursor")
 
                 tweets = self._extract_tweets(response)
                 tweets_count = len(tweets)
 
+                daily_cap_reached = False
                 if lease_id and hasattr(self.accounts_repo, "record_usage"):
-                    await _maybe_await(self.accounts_repo.record_usage(lease_id, pages=1, tweets=tweets_count))
+                    has_budget = await _maybe_await(
+                        self.accounts_repo.record_usage(lease_id, pages=1, tweets=tweets_count)
+                    )
+                    # The lease checks the daily cap only when it takes the account; a long run passed it.
+                    daily_cap_reached = has_budget is False
 
                 if preemptive_rate_limited:
                     logger.info(
@@ -1097,27 +1357,6 @@ class Runner:
                     if limit_reached and stop_event is not None:
                         stop_event.set()
 
-                    if (
-                        checkpoint_enabled
-                        and query_hash
-                        and self.resume_repo is not None
-                        and hasattr(self.resume_repo, "save_checkpoint")
-                    ):
-                        task_since = task_query.get("since")
-                        task_until = task_query.get("until")
-                        if isinstance(task_since, str) and isinstance(task_until, str):
-                            try:
-                                await _maybe_await(
-                                    self.resume_repo.save_checkpoint(
-                                        query_hash,
-                                        None if stop_due_to_empty_pages else next_cursor,
-                                        task_since,
-                                        task_until,
-                                    )
-                                )
-                            except Exception:
-                                pass
-
                     should_continue_with_cursor = (
                         not stop_due_to_empty_pages
                         and bool((response or {}).get("continue_with_cursor"))
@@ -1132,11 +1371,18 @@ class Runner:
                         )
                     if continuation_task is not None:
                         await queue.enqueue([continuation_task])
+                        if progress is not None:
+                            progress.advance(task, str(next_cursor))
+                            progress.save()
                         if preemptive_rate_limited:
                             # 429 makes compute_cooldown rest the account until x-rate-limit-reset.
                             account_status = 429
                             break
                         account_status = 1
+                        if daily_cap_reached:
+                            logger.info("Account %s reached its daily cap; another account continues.",
+                                        account.get("username"))
+                            break
                         continue
 
                     # A full last page with no cursor means X truncated the chain while tweets remain; a
@@ -1162,13 +1408,26 @@ class Runner:
                             oldest_seen=oldest_seen,
                         )
                         if subdivision_tasks:
+                            # Each child is an open task: without it in the total, a child that never ran left
+                            # the run "completed", and the run deleted its resume checkpoint.
+                            async with stats_lock:
+                                stats.tasks_total += len(subdivision_tasks)
                             await queue.enqueue(subdivision_tasks)
+                            if progress is not None:
+                                progress.add(subdivision_tasks)
                             logger.info(
                                 "Interval split into %d parts after a full page with no cursor account=%s",
                                 len(subdivision_tasks),
                                 account.get("username"),
                             )
 
+                    if progress is not None:
+                        if limit_reached and should_continue_with_cursor:
+                            # The limit stopped a chain that X would continue: a resume goes on from here.
+                            progress.advance(task, str(next_cursor))
+                        else:
+                            progress.finish(task)
+                        progress.save()
                     await queue.ack(task, stats={"pages": 1, "tweets": unique_added})
                     async with stats_lock:
                         stats.tasks_done += 1
@@ -1177,7 +1436,7 @@ class Runner:
                         account_status = 429
                         break
                     account_status = 1
-                    if limit_reached:
+                    if limit_reached or daily_cap_reached:
                         break
                     continue
 
@@ -1218,6 +1477,10 @@ class Runner:
 
                 if status_code in _AUTH_ERROR_CODES:
                     retry_reason = "account_auth_error"
+                    account_switch_inc = 1
+                    can_retry = can_retry and account_switches < max_account_switches
+                elif status_code in _MOVE_TO_ANOTHER_ACCOUNT_CODES:
+                    retry_reason = "account_refused"
                     account_switch_inc = 1
                     can_retry = can_retry and account_switches < max_account_switches
                 elif _is_transient_status(status_code):
@@ -1281,6 +1544,33 @@ class Runner:
                     self.config,
                     proven_dead=proven_dead,
                 )
+                if (
+                    account_status in (401, 403, 404, SEARCH_REFUSED_STATUS)
+                    and account_session is not None
+                    and hasattr(self.search_engine, "account_state")
+                ):
+                    # A suspended account still answers its own profile lookup, so only verify_credentials
+                    # tells it apart. It rests long, and the user learns why. Measured live on 2026-12-02: X
+                    # answered the search of a suspended account with 404 and an empty body.
+                    try:
+                        state = await self.search_engine.account_state(account, session=account_session)
+                    except Exception:
+                        state = None
+                    if state == "suspended":
+                        suspended_s = float(_cfg(self.config, "suspended_cooldown_s", 7 * 24 * 3600))
+                        status_value, available_til, cooldown_reason = 1, time.time() + suspended_s, "suspended"
+                        logger.warning(
+                            "X suspended the account %s: it cannot search. It rests %.0f days, then the run tries "
+                            "it again. Check it at https://x.com with that account.",
+                            account.get("username"),
+                            suspended_s / 86400,
+                        )
+                if young_stage_spent and account_status in (1, 429):
+                    # The pages of the day of a young account are spent; the lease does not know the stages.
+                    next_utc_midnight = float((int(time.time()) // 86400 + 1) * 86400)
+                    status_value = 1
+                    available_til = max(float(available_til or 0.0), next_utc_midnight)
+                    cooldown_reason = "young_account_daily_stage"
                 release_fields = {
                     "status": status_value,
                     "available_til": available_til,
@@ -1309,6 +1599,34 @@ class Runner:
                 )
             if account_session is not None:
                 await self._close_account_session(account_session)
+
+    @staticmethod
+    def _lift_query_bounds(request: SearchRequest) -> SearchRequest:
+        """Move `since:` and `until:` out of the query into the bounds of the run.
+
+        The query builder adds no bound when the query already holds one, so with the operators inside the query
+        every interval of the split sent the same window: five intervals read the same pages five times. X reads
+        `until:` as exclusive, so a date becomes the start of that day, and not its end as for the `until` argument.
+        """
+        query = request.search_query or ""
+        found: dict[str, str] = {}
+
+        def take(match: "re.Match[str]") -> str:
+            found[match.group(1).lower()] = match.group(2)
+            return " "
+
+        stripped = _IN_QUERY_BOUND.sub(take, query)
+        if not found:
+            return request
+        updates: dict[str, Any] = {"search_query": " ".join(stripped.split()) or None}
+        for key, value in found.items():
+            if value.endswith("_UTC"):
+                updates[key] = value
+            elif "_" in value:
+                updates[key] = f"{value}_UTC"
+            else:
+                updates[key] = f"{value}_00:00:00_UTC"
+        return request.model_copy(update=updates)
 
     @staticmethod
     def _coerce_search_request(search_request: Any) -> SearchRequest:

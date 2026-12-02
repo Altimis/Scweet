@@ -88,6 +88,16 @@ tweets = s.search("ethereum", limit=100, save=True)   # save=True writes a CSV
 Each method has an async form with the prefix `a`, for example `asearch()`. Each one returns a
 `list[dict]`.
 
+For a large run, the search, the timelines and the follower lists also stream: `iter_search()`,
+`iter_profile_tweets()`, `iter_followers()` and the others yield each row as its page arrives, so the memory stays
+flat for any `limit`, and `save=True` writes each page as it arrives. The async forms are `aiter_search()` and the
+others, for `async for`.
+
+```python
+for tweet in s.iter_search("bitcoin", limit=50_000, save=True):
+    print(tweet["tweet_id"])
+```
+
 Read [the full reference](documentation.md) for every parameter.
 
 ---
@@ -95,6 +105,7 @@ Read [the full reference](documentation.md) for every parameter.
 ## Next steps
 
 - [Add a proxy](documentation.md#account-setup) before you read a large volume.
+- [Stream the rows](documentation.md#streaming-rows-as-they-arrive) of a large run.
 - [Use several accounts](documentation.md#account-management-scweetdb) to read more in one day.
 - [Read the configuration](documentation.md#configuration-reference) for every setting.
 - [Read the errors](documentation.md#error-handling) that Scweet raises, and what each one means.

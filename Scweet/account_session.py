@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import inspect
 import json
 import logging
 import os
 import re
-import uuid
+import threading
 from dataclasses import dataclass
 from typing import Any, Mapping, Optional, Tuple
 
@@ -97,19 +98,71 @@ def _record_get(record: Mapping[str, Any], *keys: str) -> Any:
     return None
 
 
-def fill_proxy_session_placeholder(proxy: Any, account: Mapping[str, Any]) -> Any:
-    """Replace `{session}` with a token unique to this account and this build.
+# The headers of an API call of the web client of X in Chrome, beyond the identity of the browser.
+API_FETCH_HEADERS: dict[str, Any] = {
+    "accept": "*/*",
+    "content-type": "application/json",
+    "priority": "u=1, i",
+    "sec-fetch-dest": "empty",
+    "sec-fetch-mode": "cors",
+    "sec-fetch-site": "same-origin",
+    "upgrade-insecure-requests": None,
+    "sec-fetch-user": None,
+}
 
-    The random part makes a rebuilt session reach a new exit IP, so a retry does not repeat a dead exit.
+_LANGUAGE_REGION = {
+    "en": "US", "pt": "BR", "es": "ES", "fr": "FR", "de": "DE", "it": "IT", "nl": "NL", "tr": "TR", "ru": "RU",
+    "pl": "PL",
+}
+
+
+def language_of(cookies: Any, *, default: str = "en") -> str:
+    """The language of the account: its `lang` cookie, which X sets from the setting of the account."""
+    value = ""
+    if isinstance(cookies, dict):
+        value = str(cookies.get("lang") or "")
+    value = value.strip().lower()
+    if value and len(value) <= 8 and value.replace("-", "").isalpha():
+        return value
+    return default or "en"
+
+
+def chrome_accept_language(code: str) -> str:
+    """The `accept-language` of Chrome for this language: q falls by 0.1 for each tag.
+
+    `pt` gives `pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7`, as Chrome sends it for a user in Portuguese.
     """
-    def _token() -> str:
-        # Letters and digits only: the strictest session-name charset any provider enforces.
-        name = re.sub(r"[^A-Za-z0-9]", "", str(account.get("username") or "")) or "acct"
-        return f"{name}{uuid.uuid4().hex[:8]}"
+    base, _, region = code.partition("-")
+    region = region.upper() or _LANGUAGE_REGION.get(base, "")
+    tags = [f"{base}-{region}", base] if region else [base]
+    if base != "en":
+        tags += ["en-US", "en"]
+    parts = [tags[0]]
+    for index, tag in enumerate(tags[1:], start=1):
+        q = round(1 - index / 10, 1)
+        parts.append(f"{tag};q={q:g}")
+    return ",".join(parts)
 
+
+_SESSION_GENERATIONS: dict[str, int] = {}
+_SESSION_GENERATIONS_LOCK = threading.Lock()
+
+
+def fill_proxy_session_placeholder(proxy: Any, account: Mapping[str, Any], *, new_exit: bool = False) -> Any:
+    """Replace `{session}` with the token of this account.
+
+    One account keeps one token at each build, so its API calls and its page loads of x.com leave from one exit IP:
+    one session at two IPs is the pattern of a stolen cookie, and X revokes such a session. `new_exit=True` moves
+    the account to its next token, after a network failure of its exit, so a retry does not repeat a dead exit.
+    """
     if not _holds_session_placeholder(proxy):
         return proxy
-    token = _token()
+    # Letters and digits only: the strictest session-name charset any provider enforces.
+    name = re.sub(r"[^A-Za-z0-9]", "", str(account.get("username") or "")) or "acct"
+    with _SESSION_GENERATIONS_LOCK:
+        generation = _SESSION_GENERATIONS.get(name, 0) + (1 if new_exit else 0)
+        _SESSION_GENERATIONS[name] = generation
+    token = f"{name}{hashlib.sha256(f'{name}:{generation}'.encode()).hexdigest()[:8]}"
     if isinstance(proxy, str):
         return proxy.replace("{session}", token)
     return {k: (v.replace("{session}", token) if isinstance(v, str) else v) for k, v in proxy.items()}
@@ -135,7 +188,7 @@ def repin_proxy_session(session: Any) -> bool:
     if not remembered:
         return False
     template, account = remembered
-    proxies = normalize_http_proxies(fill_proxy_session_placeholder(template, account))
+    proxies = normalize_http_proxies(fill_proxy_session_placeholder(template, account, new_exit=True))
     return bool(proxies) and apply_proxies_to_session(session, proxies)
 
 
@@ -354,14 +407,22 @@ class AccountSessionBuilder:
                     continue
 
     def _apply_headers(self, session: Any, material: AccountAuthMaterial) -> None:
-        headers = {
+        code = language_of(material.cookies, default=self.client_language)
+        headers: dict[str, Any] = {
             "Authorization": f"Bearer {material.bearer_token}",
             "X-Csrf-Token": material.csrf_token,
             "X-Twitter-Auth-Type": "OAuth2Session",
             "X-Twitter-Active-User": "yes",
-            "X-Twitter-Client-Language": self.client_language,
+            "X-Twitter-Client-Language": code,
             "Referer": self.referer,
         }
+        if is_curl_cffi_session(session):
+            # The defaults of the impersonated Chrome are a page load: an HTML accept, sec-fetch-mode navigate,
+            # upgrade-insecure-requests. The web client of X sends its API calls as a fetch. Measured with a local
+            # echo server: a value of None removes a default of curl_cffi (0.14, 0.15 and 0.17), and the user agent
+            # and the client hints stay the ones that match the TLS handshake.
+            headers.update(API_FETCH_HEADERS)
+            headers["accept-language"] = chrome_accept_language(code)
 
         # curl_cffi sets its own UA consistent with impersonation; overriding it can cause fingerprint mismatches.
         # For non-curl clients, we provide a browser-like UA by default.

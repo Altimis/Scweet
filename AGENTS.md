@@ -11,7 +11,7 @@ come before a feature.
 ## Map
 
 - `Scweet/` — the importable package. Every module is flat inside it, with no sub-package.
-- `tests/` — 52 files and 531 tests. A pytest marker selects the level. `tests/fixtures/` holds the
+- `tests/` — 71 files and 622 tests. A pytest marker selects the level. `tests/fixtures/` holds the
   captured answers of X.
 - `examples/` — short scripts that a reader can run.
 - `docs/` — the pages that only the site holds: `index.md` and `guides/`. `docs_hooks.py` copies `DOCUMENTATION.md`,
@@ -24,13 +24,18 @@ come before a feature.
 ## The shape of a request
 
 ```
-Scweet.search()            the public method, in client.py
+Scweet.search()            the public method, in client.py (Scweet.iter_search() streams the same run)
   Runner.run_search()      runner.py. It plans, then it starts the workers
     split_time_intervals()  scheduler.py. It divides the period into n_splits intervals
     queue.enqueue()         queue.py. One task for each interval
     acquire_leases()        repos.py. One account for each worker, from SQLite
+    _supervise_workers()    runner.py. It replaces a worker that leaves while tasks remain
       ApiEngine.search_tweets()   api_engine.py. One page for each request
 ```
+
+`iter_*` and `aiter_*` in `client.py` pass a page callback to the runner and ask it to keep no list
+(`keep_tweets=False`): `streaming.py` turns the callback into a bounded queue, and the plain generator runs that
+stream on its own event loop in a thread.
 
 ## Invariants. A defect in one of these is silent
 
@@ -74,9 +79,39 @@ Scweet.search()            the public method, in client.py
   2026-10-22 on a residential provider: 5 of 30 fresh sessions timed out, and a session that failed once failed
   again, 6 of 6. Two static datacenter proxies answered 60 of 60. Without the retry, a profile timeline lost its
   one user lookup and reported the target complete with 0 tweets.
+- **A search continues through the rate-limit window of X.** A worker leaves its account at the margin of the
+  window and after an error. While tasks remain, `_supervise_workers` leases a replacement, and when every account
+  rests for the rate limit it waits for the first one, up to `run_wait_max_s` (1200s). Measured offline on
+  2026-12-01: one account and `limit=5000` returned 960 tweets and no error without it. It never waits for an
+  account that rests after a network or an auth failure: with no network, that wait turned an error of a few
+  seconds into one of six minutes.
+- **A status that names the account moves the interval, and never fails it.** 401, 403, a signed 404, a lock (423)
+  and a refused search (471, `SEARCH_REFUSED_STATUS`) retry on another account (`_MOVE_TO_ANOTHER_ACCOUNT_CODES`).
+  X refuses the search of an account with HTTP 200, an error on the timeline, and no timeline (captured 2026-11-21,
+  `tests/fixtures/search_refused_real.json`); `_is_refused_search` maps it. A lock and a refusal keep a reusable
+  status, so the account returns after its rest.
+- **Only verify_credentials sees a suspension.** X still shows a suspended user its own profile, so the self-lookup
+  of `probe_account_alive` says "alive". After a 401, a 403, a 404 or a refusal, the runner asks `account_state`,
+  and a suspended account rests `suspended_cooldown_s` (7 days). Measured live on 2026-12-02: X answered the search
+  of a suspended account with 404 and an empty body.
+- **Every failure of an account gives it a rest, or the supervisor leases it again at once.** A worker that leaves
+  with a status that `compute_cooldown` does not rest (a 407 of the proxy check was one) comes back on the next
+  lease, for ever. A failed proxy check therefore rests the account as a network failure (599).
+- **One account keeps one exit IP.** `fill_proxy_session_placeholder` gives an account the same `{session}` token
+  at each build, and the page loads of x.com for the transaction id and the manifest use the proxy and the token of
+  the account whose cookies they send. Only `new_exit=True`, after a network failure, moves the account. One session
+  at several IPs is the pattern of a stolen cookie.
+- **An API call is a fetch, not a page load.** The defaults of the impersonated Chrome are a navigation.
+  `API_FETCH_HEADERS` in `account_session.py` replaces them, and a value of `None` removes a default of curl_cffi
+  (measured on 0.14, 0.15 and 0.17 with a local echo server). The user agent and the client hints stay those of
+  curl_cffi, so they match the TLS handshake.
+- **A method never turns a refusal into `[]`.** `_raise_when_refused` in `client.py` raises when the status is not
+  200 and no row came. A status of 200 with no row stays `[]`: that is real data.
 - **A run waits a bounded time for a cooldown before it fails.** When every account holds a cooldown, the run
   waits up to `pool_wait_max_s` (120s) and retries every `pool_wait_poll_s` (5s), because a cooldown expires.
-  It ends with `AccountPoolExhausted` only after the wait. Set `pool_wait_max_s` to 0 to fail at once.
+  It ends with `AccountPoolExhausted` only after the wait. It does not wait when no account can return in that
+  time (`next_available_at` in `repos.py`), so a pool with no usable account fails at once. Set
+  `pool_wait_max_s` to 0 to fail at once.
 - **The daily caps bound one account.** `daily_requests_limit` is 300 and `daily_tweets_limit` is 6,000. One
   account therefore delivers up to 6,000 tweets in a day with the defaults. A run that needs more in one day
   needs more accounts, or an explicit higher cap.

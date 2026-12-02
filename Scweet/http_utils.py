@@ -141,6 +141,11 @@ NO_SIGNATURE_DETAIL = "no x-client-transaction-id header: the build of the reque
 # Not 404: X answers 404 with an empty body to a request without the x-client-transaction-id header, and that 404
 # names our request, never the account. The engine returns this code in its place, so no account rests for it.
 UNSIGNED_REQUEST_STATUS = 490
+# X refuses a search with HTTP 200: `"errors": [{"message": "Internal server error", "path": ["search_by_raw_query",
+# "search_timeline", "timeline"]}]` and an empty `search_timeline`. Captured 2026-11-21 (tests/fixtures/
+# search_refused_real.json). The account gets it for every query, so it is a refusal of the account and not an
+# empty result: the account rests, and the interval moves to another account.
+SEARCH_REFUSED_STATUS = 471
 NO_SIGNATURE_CAUSE = (
     "cause: X answers 404 to a request without the x-client-transaction-id header. Scweet could not "
     "build that header: X did not accept the cookies of any account for its bootstrap page, or the proxy "

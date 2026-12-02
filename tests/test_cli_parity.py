@@ -30,6 +30,13 @@ METHOD_TO_COMMAND = {
     "search_users": "search-users",
     "get_trending": "trending",
     "refresh_manifest": "refresh-manifest",
+    # The command of a list method pulls its streaming twin, with the same keywords.
+    "iter_search": "search",
+    "iter_profile_tweets": "profile-tweets",
+    "iter_profile_media": "profile-media",
+    "iter_followers": "followers",
+    "iter_following": "following",
+    "iter_verified_followers": "verified-followers",
 }
 
 # A keyword that the CLI exposes under a shorter flag name.

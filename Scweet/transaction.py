@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 import time
 from typing import Any, Optional
 
@@ -95,6 +96,10 @@ class TransactionIdProvider:
         if not self._cookie_sets and cookies:
             self._cookie_sets = [{"username": None, "cookies": dict(cookies)}]
         self._cookies = self._cookie_sets[0]["cookies"] if self._cookie_sets else cookies
+        self._current_set: Optional[dict] = self._cookie_sets[0] if self._cookie_sets else None
+        self._build_lock = threading.RLock()
+        # A failed build moves the account to a new exit at its next build; a good exit stays.
+        self._exit_failed = False
         self.session_factory = session_factory or self._build_default_session_factory()
         self.user_agent_override = _as_str(user_agent)
 
@@ -156,6 +161,7 @@ class TransactionIdProvider:
         last_kind = None
         for index, item in enumerate(self._cookie_sets):
             self._cookies = item.get("cookies")
+            self._current_set = item
             built, kind = self._build_with_current_cookies()
             if built is not None:
                 return built
@@ -181,12 +187,17 @@ class TransactionIdProvider:
         from x_client_transaction import ClientTransaction
         from x_client_transaction.utils import handle_x_migration
 
-        # A new token for {session} at each build: with one token for the life of the provider, a dead exit
-        # failed every attempt and every rebuild, and each request then left without the header.
+        # The page load leaves from the proxy and the {session} token of the account whose cookies it sends, so
+        # X sees that session at one IP. After a failed build the token moves: with one token for every build, a
+        # dead exit failed every attempt, and each request then left without the header.
         from .account_session import fill_proxy_session_placeholder
 
+        current = self._current_set or {}
+        proxy = current.get("proxy") if current.get("proxy") is not None else self.proxy
         self._http_proxies = normalize_http_proxies(
-            fill_proxy_session_placeholder(self.proxy, {"username": "manifest"})
+            fill_proxy_session_placeholder(
+                proxy, {"username": current.get("username") or "manifest"}, new_exit=self._exit_failed
+            )
         )
         session = None
         try:
@@ -194,12 +205,9 @@ class TransactionIdProvider:
             if session is None:
                 return None, None
 
-            headers = {
-                "Referer": "https://x.com/",
-                "Origin": "https://x.com",
-                "X-Twitter-Active-User": "yes",
-                "X-Twitter-Client-Language": "en",
-            }
+            # A page load: the defaults of the impersonated browser are a real navigation. Origin and the
+            # X-Twitter-* headers belong to the API calls, and no browser sends them on a GET of x.com.
+            headers: dict[str, str] = {}
             if self.user_agent_override is not None:
                 headers["User-Agent"] = self.user_agent_override
             elif not is_curl_cffi_session(session):
@@ -244,9 +252,11 @@ class TransactionIdProvider:
                 ondemand_file_response=od_html,
             )
             logger.info("Transaction-id bootstrap success")
+            self._exit_failed = False
             return client_transaction, None
         except Exception as exc:
             logger.warning("Transaction-id bootstrap exception: %s", str(exc))
+            self._exit_failed = True
             return None, None
         finally:
             if session is not None and hasattr(session, "close"):
@@ -289,11 +299,12 @@ class TransactionIdProvider:
             return True
         if not self.enabled:
             return False
-        self._client_transaction = None
-        self._client_ready_at = 0.0
-        self._last_failure_at = 0.0
-        self._rebuild_with_retries()
-        return self._client_transaction is not None
+        with self._build_lock:
+            self._client_transaction = None
+            self._client_ready_at = 0.0
+            self._last_failure_at = 0.0
+            self._rebuild_with_retries()
+            return self._client_transaction is not None
 
     def generate(self, *, method: str, path: str) -> Optional[str]:
         if self._static_tx_id:
@@ -301,10 +312,12 @@ class TransactionIdProvider:
         if not self.enabled:
             return None
 
-        now_ts = time.time()
-        expired = (now_ts - self._client_ready_at) >= self.refresh_ttl_s
-        if self._client_transaction is None or expired:
-            self._rebuild_with_retries()
+        if self._client_transaction is None or (time.time() - self._client_ready_at) >= self.refresh_ttl_s:
+            # One build for all the workers that need it: each build loads x.com/home with the cookies of an
+            # account, and five workers that started together made five page loads.
+            with self._build_lock:
+                if self._client_transaction is None or (time.time() - self._client_ready_at) >= self.refresh_ttl_s:
+                    self._rebuild_with_retries()
 
         if self._client_transaction is None:
             return None

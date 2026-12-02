@@ -258,6 +258,43 @@ tweets = await s.asearch("query", since="2024-01-01", limit=100)
 
 ---
 
+## Streaming: rows as they arrive
+
+The list methods return one list at the end of the run. For a large run, use the streaming twin: it yields each row as
+its page arrives, and the run holds no list of its rows, so the memory stays flat for any `limit`.
+
+```python
+for tweet in s.iter_search("bitcoin", since="2024-01-01", limit=50_000, save=True):
+    print(tweet["tweet_id"], tweet["text"])
+
+async for tweet in s.aiter_search("bitcoin", limit=1000):
+    ...
+```
+
+| List method | Streaming twin | Async streaming twin |
+|---|---|---|
+| `search()` | `iter_search()` | `aiter_search()` |
+| `get_profile_tweets()` | `iter_profile_tweets()` | `aiter_profile_tweets()` |
+| `get_profile_media()` | `iter_profile_media()` | `aiter_profile_media()` |
+| `get_followers()` | `iter_followers()` | `aiter_followers()` |
+| `get_following()` | `iter_following()` | `aiter_following()` |
+| `get_verified_followers()` | `iter_verified_followers()` | `aiter_verified_followers()` |
+
+Each twin takes the arguments of its list method and yields the same rows.
+
+- **Stop at any time.** A `break` stops the run, and the accounts are released before the loop ends. The run waits
+  when the consumer is slow, so it never reads more than `stream_buffer_pages` pages ahead of you, and a stop spends
+  no more requests than that. With `aiter_*`, close the stream to stop it at once: `contextlib.aclosing(...)`
+  (Python 3.10+) or `await stream.aclose()`.
+- **`save=True` writes each page as it arrives.** A crash or Ctrl+C keeps every page that came before it.
+- **The plain generator works in Jupyter.** It runs its event loop in a thread, so a running loop does not stop it.
+- **An error comes after the rows.** When the run fails, the loop first yields the rows that arrived, then raises.
+
+The CLI commands `search`, `profile-tweets`, `profile-media`, `followers`, `following` and `verified-followers` use
+the streaming twins: `--save` writes each page as it arrives, and `--pretty` prints the same JSON array as before.
+
+---
+
 ## Profile Tweets
 
 Fetch tweets from user timelines:
@@ -343,17 +380,18 @@ All three methods share the parameters below and return the same user record.
 | `limit` | `int` | `None` | Max users to collect. `None` = no cap. **Recommended to always set.** |
 | `max_empty_pages` | `int` | config value | Stop after N consecutive empty pages |
 | `resume` | `bool` | `False` | Resume from last checkpoint |
-| `raw_json` | `bool` | `False` | Include full Twitter user payload under `raw` key |
+| `raw_json` | `bool` | `False` | Kept so that an older call still works. Each record already carries the full payload under `raw`. |
 | `save` | `bool` | `False` | Save results to disk |
 | `save_format` | `str` | config value | `"csv"`, `"json"`, or `"both"` |
 | `save_name` | `str` | auto-generated | Base filename for saved output (without extension) |
 
 ### raw_json option
 
-By default, follower/following records contain curated fields. With `raw_json=True`, each record includes the full Twitter user payload under a `raw` key (CSV output stays curated regardless):
+Each follower, following and user-info record carries the curated fields and the full user payload of X under a
+`raw` key, with or without `raw_json`. The CSV holds `raw`, `target` and `type` as JSON text in their cells.
 
 ```python
-users = s.get_followers(["elonmusk"], limit=100, raw_json=True)
+users = s.get_followers(["elonmusk"], limit=100)
 # users[0]["raw"] contains the full GraphQL user object
 ```
 
@@ -552,7 +590,7 @@ Returned by `get_followers()`, `get_following()`, `get_verified_followers()`, an
 | `identity_verified` | `bool` | X confirmed the identity of the person |
 | `pinned_tweet_ids` | `list[str]` | The pinned tweet of the profile |
 | `description_urls` | `list[str]` | Expanded links inside the bio |
-| `raw` | `dict` | Full GraphQL payload (only present when `raw_json=True`) |
+| `raw` | `dict` | Full GraphQL payload |
 
 The counts above were `0` for every profile before 5.6.0. X stopped sending the flat `legacy` object
 and moved the counts into other nodes of the answer, and the parser read only the old place. Version
@@ -560,7 +598,7 @@ and moved the counts into other nodes of the answer, and the parser read only th
 
 **Followers / following only:** each record also has `type` (`"followers"`, `"following"` or `"verified_followers"`) and `target` (info about the queried account).
 
-**User info only:** each record has `input` (the queried input) instead of `type`/`target`. The `raw` field is omitted by default (not present unless the underlying engine returns it).
+**User info only:** each record has `input` (the queried input) instead of `type`/`target`. It also carries `raw`.
 
 ---
 
@@ -576,7 +614,14 @@ tweets = s.search("query", since="2024-01-01", until="2024-06-01", limit=1000)
 tweets = s.search("query", since="2024-01-01", until="2024-06-01", limit=1000, resume=True)
 ```
 
-Resume works by matching a hash of the query parameters. The same `since`, `until`, `query`, `lang`, and `display_type` must be provided to resume correctly.
+Every search keeps a checkpoint, also without `resume=True`, so the first run of an interrupted search is the one
+that writes it. The checkpoint holds each open interval of the run with its own cursor; `resume=True` continues
+exactly those intervals, from their cursors, inside the dates of the first run. A run that finishes deletes its
+checkpoint. The key is the whole request: the query, every filter, `lang`, `display_type`, and the dates as you gave
+them. Call `resume=True` with the same arguments.
+
+`get_profile_tweets`, `get_profile_media` and the follower methods also keep the cursor of each profile that did not
+finish, and `resume=True` continues each one from its cursor.
 
 ---
 
@@ -611,6 +656,7 @@ s = Scweet(
 |-------|------|---------|-------------|
 | `save_dir` | `str` | `"outputs"` | Default output directory |
 | `save_format` | `str` | `"csv"` | Default format: `"csv"`, `"json"`, or `"both"` |
+| `stream_buffer_pages` | `int` | `2` | The pages that an `iter_*` method holds between the run and your loop. When your loop is slower, the run waits, so a loop that stops early spends at most this many pages, plus one in flight for each account. |
 
 ### HTTP Tuning
 
@@ -643,6 +689,7 @@ One request of X carries several ids. These values hold the largest batch that e
 | `max_empty_pages` | `int` | `3` | Stop only after N **consecutive** empty result pages. X sends a stray empty page mid-stream, so a value of 1 loses the rest of the results. |
 | `api_page_size` | `int` | `20` | Tweets per API page (1-100) |
 | `window_request_limit` | `int` | `50` | Requests allowed per account per rate-limit window. X counts the total in a window, so a short run bursts this budget and waits nothing. |
+| `profile_window_request_limit` | `int` | `145` | Window budget for the user-info and profile-timeline paths. X allows 150 profile requests in a window for each account, so this budget keeps a margin of 5. These paths also stop an account at a `429`, a refusal or a lock, rest it, and continue on another account. |
 | `relationship_window_request_limit` | `int` | `45` | Window budget for the followers/following paths. X allows 50 there and restricts an account more easily than at a search, so this budget keeps a margin of 5. |
 | `rate_limit_window_s` | `float` | `900.0` | Length of the rate-limit window in seconds (X uses ~15 minutes) |
 | `min_delay_s` | `float` | `1.0` | Floor between two requests of one account, so a burst does not arrive at wire speed. `0` removes the floor; the window limit still respects X. |
@@ -661,8 +708,14 @@ One request of X carries several ids. These values hold the largest batch that e
 | `transient_cooldown_s` | `float` | `120.0` | Cooldown for transient errors (e.g., 404/stale query IDs) |
 | `auth_cooldown_s` | `float` | `2592000.0` | Cooldown when an account is **proven** dead (30 days). A 401/403 from a page gives only a short cooldown; the long block applies only after a self-lookup of the account's own handle also fails. |
 | `cooldown_jitter_s` | `float` | `10.0` | Random jitter added to cooldowns |
-| `locked_cooldown_s` | `float` | `3600.0` | Rest time for an account that X locked behind a human challenge (code 326 in a 200 answer). The log names the unlock page; the account retries after each rest until you unlock it. |
-| `pool_wait_max_s` | `float` | `120.0` | When every account is on cooldown, wait up to this long for one to expire before failing. Set `0` to fail immediately. |
+| `locked_cooldown_s` | `float` | `3600.0` | Rest time for an account that X locked behind a human challenge (code 326 in a 200 answer). The log names the unlock page; the account returns after each rest, and the interval moves to another account. |
+| `pool_wait_max_s` | `float` | `120.0` | At the start of a run, when every account is on cooldown, wait up to this long for one to expire before failing. The run does not wait when no account can return in that time, for example when no account is usable. Set `0` to fail immediately. |
+| `run_wait_max_s` | `float` | `1200.0` | During a search, when every account rests for the rate limit of X and work remains, wait up to this long for the first account to return, then continue. X allows 50 searches in 15 minutes for each account, so one account and `limit=5000` need several windows. The log names the time of the next window. The run does not wait for an account that rests after a network or an auth failure. Set `0` to end the run at the first window. |
+| `search_refused_cooldown_s` | `float` | `21600.0` | Rest time for an account whose search X refused (HTTP 200 with an error and no timeline). X refuses every query of that account, so the rest is long, and the interval moves to another account. |
+| `show_sensitive_content` | `bool` | `False` | Turn off "Hide sensitive content" in the search settings of each account, once, before its first search. With the filter on, X hides posts from a search and from the replies of a tweet: 15 posts against 40 on 2 pages in one measurement. It changes a setting of your account, so it is off unless you turn it on. |
+| `young_account_ramp` | `bool` | `False` | Ramp the search of an account that Scweet uses for the first time: a share of the window, a page cap for the day, and a longer gap between two requests, which grow with the age of the account. New sessions that search in bursts on their first day risk a suspension. The age counts from the first use by Scweet, so an old account also ramps once. |
+| `young_account_ramp_stages` | `list` | — | 8 stages over 14 days. Each stage is `(age in hours, pages a day, share of the window, seconds between two requests)`, from `(24, 20, 0.10, 2.5)` to `(336, 450, 0.60, 1.0)`. These are starting values, not a measurement. |
+| `suspended_cooldown_s` | `float` | `604800.0` | Rest time for an account that X suspended. After a refusal, a 404, a 401 or a 403, Scweet asks `verify_credentials`, because a suspended account still answers a lookup of its own profile. The log names the suspension. |
 | `pool_wait_poll_s` | `float` | `5.0` | How often to retry leasing while waiting for a cooldown to expire |
 | `task_retry_base_s` | `int` | `1` | Base delay for task retry backoff |
 | `task_retry_max_s` | `int` | `30` | Max delay for task retry backoff |
@@ -673,7 +726,7 @@ One request of X carries several ids. These values hold the largest batch that e
 | `n_splits` | `int` | `5` | Number of time interval splits for search. The run raises this to the account count when there are more accounts, so every account does work. |
 | `max_interval_depth` | `int` | `100` | How many times the run may continue a `Latest` interval when a cursor chain ends while tweets remain; it continues from the oldest tweet. A `Top` search is ranked, not in time order, so the run does not continue a `Top` interval (use `Latest` for a large volume). This is a safety backstop; the floor `scheduler_min_interval_s` and the result limit are the real bounds. `0` turns the continuation off. |
 | `priority` | `int` | `1` | Task priority |
-| `proxy_check_on_lease` | `bool` | `True` | Verify proxy connectivity before leasing |
+| `proxy_check_on_lease` | `bool` | `True` | Verify proxy connectivity before leasing. The check tries twice, and a failed check rests the account for `transient_cooldown_s`. |
 | `proxy_check_url` | `str` | `"https://x.com/robots.txt"` | URL for proxy check |
 | `proxy_check_timeout_s` | `float` | `10.0` | Timeout for proxy check |
 | `profile_timeline_allow_anonymous` | `bool` | `False` | Allow anonymous profile timeline requests |
@@ -686,6 +739,7 @@ One request of X carries several ids. These values hold the largest batch that e
 | `manifest_ttl_s` | `int` | `3600` | Cache TTL for remote manifest |
 | `manifest_update_on_init` | `bool` | `False` | Fetch remote manifest on init |
 | `manifest_scrape_on_init` | `bool` | `False` | Scrape fresh query IDs from X on init |
+| `manifest_auto_refresh_s` | `float` | `86400.0` | Read the query ids and the search switches from X again when the last read is older than this, before a request. The web client of X reads both each day, and the bundled manifest differs from it. It needs one usable account, tries at most once an hour, and keeps the cached manifest when it fails. `0` turns it off. |
 
 ---
 

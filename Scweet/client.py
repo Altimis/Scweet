@@ -5,7 +5,7 @@ import logging
 import os
 import warnings
 from datetime import date, timedelta
-from typing import Any, Optional
+from typing import Any, AsyncIterator, Callable, Iterator, Optional
 
 from .config import ScweetConfig
 from .exceptions import ScweetError
@@ -206,6 +206,8 @@ class Scweet:
             db_path=db_path,
             manifest_url=cfg.manifest_url,
             ttl_s=cfg.manifest_ttl_s,
+            auto_refresh_s=cfg.manifest_auto_refresh_s,
+            scrape_kwargs=self._bootstrap_page_kwargs,
         )
         if cfg.manifest_scrape_on_init:
             try:
@@ -274,6 +276,7 @@ class Scweet:
         try:
             from .repos import _cookies_to_dict
             from .schema import AccountTable
+            from .utils import normalize_proxy_payload
             from .storage import session_scope
             from sqlalchemy import or_, select
 
@@ -295,7 +298,13 @@ class Scweet:
                 for account in session.execute(stmt).scalars():
                     cookies = _cookies_to_dict(account.cookies_json)
                     if cookies.get("auth_token") and cookies.get("ct0"):
-                        sets.append({"username": account.username, "cookies": cookies})
+                        # The page load of an account leaves from its own proxy, as its API calls do.
+                        own_proxy = normalize_proxy_payload(account.proxy_json)
+                        sets.append({
+                            "username": account.username,
+                            "cookies": cookies,
+                            "proxy": own_proxy if own_proxy is not None else self._config.proxy,
+                        })
                 return sets
         except Exception:
             logger.exception("Could not read the accounts for the transaction bootstrap")
@@ -307,12 +316,16 @@ class Scweet:
         return dict(sets[0]["cookies"]) if sets else None
 
     def _bootstrap_page_kwargs(self) -> dict[str, Any]:
-        """The cookies and the proxy that a scrape of the page of X needs."""
-        kwargs: dict[str, Any] = {"proxy": self._config.proxy}
-        cookies = self._get_cookies_for_transaction_init()
-        if cookies:
-            kwargs["cookies"] = cookies
-        return kwargs
+        """The cookies, the proxy and the account of a scrape of the page of X.
+
+        The page load leaves from the proxy and the `{session}` token of the account whose cookies it sends, so X
+        sees that session at one IP.
+        """
+        sets = self._cookie_sets_for_transaction_init()
+        if not sets:
+            return {"proxy": self._config.proxy}
+        first = sets[0]
+        return {"proxy": first.get("proxy"), "cookies": dict(first["cookies"]), "account": first.get("username")}
 
     # ── Search ──────────────────────────────────────────────────────────
 
@@ -376,7 +389,7 @@ class Scweet:
             (``image_links``), ``raw``. CSV output flattens ``user`` and
             ``media`` into separate columns.
         """
-        return asyncio.run(
+        return self._run_sync(
             self.asearch(
                 query,
                 since=since,
@@ -458,39 +471,10 @@ class Scweet:
         save_name: Optional[str] = None,
     ) -> list[dict]:
         """Async variant of :meth:`search`. See :meth:`search` for full docs."""
-        from .models import SearchRequest
-        from .resume import compute_query_hash, resolve_resume_start
-
-        if not since:
-            since = (date.today() - timedelta(days=30)).strftime("%Y-%m-%d")
-        if not until:
-            until = date.today().strftime("%Y-%m-%d")
-
-        effective_max_empty = max_empty_pages or self._config.max_empty_pages
-
-        query_hash = compute_query_hash({
-            "since": since,
-            "until": until,
-            "query": query,
-            "lang": lang,
-            "display_type": display_type,
-            "max_empty_pages": effective_max_empty,
-        })
-
-        initial_cursor: Optional[str] = None
-        if resume:
-            since, initial_cursor = resolve_resume_start(
-                mode="db_cursor",
-                csv_path=None,
-                requested_since=since,
-                resume_repo=self._resume_repo,
-                query_hash=query_hash,
-            )
-
-        search_request = SearchRequest(
+        search_request, since, until = self._search_request(
+            query,
             since=since,
             until=until,
-            search_query=query or None,
             all_words=all_words,
             any_words=any_words,
             exact_phrases=exact_phrases,
@@ -516,12 +500,10 @@ class Scweet:
             near=near,
             within=within,
             lang=lang,
-            limit=limit,
             display_type=display_type,
+            limit=limit,
+            max_empty_pages=max_empty_pages,
             resume=resume,
-            initial_cursor=initial_cursor,
-            query_hash=query_hash,
-            max_empty_pages=effective_max_empty,
         )
 
         result = await self._runner.run_search(search_request)
@@ -533,6 +515,72 @@ class Scweet:
             self._save_output(tweets, "search", save_format, save_name=name)
 
         return tweets
+
+    def _search_request(
+        self,
+        query: str,
+        *,
+        since: Optional[str],
+        until: Optional[str],
+        lang: Optional[str],
+        display_type: str,
+        limit: Optional[int],
+        max_empty_pages: Optional[int],
+        resume: bool,
+        **filters: Any,
+    ):
+        """The SearchRequest of one search, and its since and until after the defaults.
+
+        `asearch` and `aiter_search` share it, so a list and a stream of one search read the same tweets and
+        share one resume checkpoint.
+        """
+        from .models import SearchRequest
+        from .resume import compute_query_hash, resolve_resume_start
+
+        effective_max_empty = max_empty_pages or self._config.max_empty_pages
+
+        # The key of the checkpoint holds the whole request as the caller gave it. The filters must be in it: with
+        # only the query, `from_users=["alice"]` and `["bob"]` shared one checkpoint. The dates are the given ones,
+        # because a default date moves each day; a resume reads its bounds from the checkpoint.
+        query_hash = compute_query_hash({
+            "since": since,
+            "until": until,
+            "query": query,
+            "lang": lang,
+            "display_type": display_type,
+            "max_empty_pages": effective_max_empty,
+            "filters": {k: v for k, v in sorted(filters.items()) if v is not None},
+        })
+
+        if not since:
+            since = (date.today() - timedelta(days=30)).strftime("%Y-%m-%d")
+        if not until:
+            until = date.today().strftime("%Y-%m-%d")
+
+        initial_cursor: Optional[str] = None
+        if resume:
+            since, initial_cursor = resolve_resume_start(
+                mode="db_cursor",
+                csv_path=None,
+                requested_since=since,
+                resume_repo=self._resume_repo,
+                query_hash=query_hash,
+            )
+
+        search_request = SearchRequest(
+            since=since,
+            until=until,
+            search_query=query or None,
+            lang=lang,
+            limit=limit,
+            display_type=display_type,
+            resume=resume,
+            initial_cursor=initial_cursor,
+            query_hash=query_hash,
+            max_empty_pages=effective_max_empty,
+            **filters,
+        )
+        return search_request, since, until
 
     # ── Profile Tweets ──────────────────────────────────────────────────
 
@@ -552,7 +600,7 @@ class Scweet:
 
         Pass ``include_replies=True`` to also collect the replies of each user.
         """
-        return asyncio.run(
+        return self._run_sync(
             self.aget_profile_tweets(
                 users, limit=limit, max_empty_pages=max_empty_pages,
                 resume=resume, include_replies=include_replies,
@@ -597,7 +645,7 @@ class Scweet:
         save_name: Optional[str] = None,
     ) -> list[dict]:
         """Fetch the media tweets of user timelines. Returns list of tweet dicts (same schema as :meth:`search`)."""
-        return asyncio.run(
+        return self._run_sync(
             self.aget_profile_media(
                 users, limit=limit, max_empty_pages=max_empty_pages,
                 resume=resume, save=save, save_format=save_format, save_name=save_name,
@@ -641,31 +689,94 @@ class Scweet:
         save_format: Optional[str] = None,
         save_name: Optional[str] = None,
     ) -> list[dict]:
-        from .models import ProfileTimelineRequest
-        from .user_identity import normalize_user_targets
-
-        resolved = normalize_user_targets(users=users)
-        targets = resolved.get("targets", [])
-        effective_max_empty = max_empty_pages or self._config.max_empty_pages
-        request = ProfileTimelineRequest(
-            targets=targets,
-            limit=limit,
-            resume=resume,
-            allow_anonymous=self._config.profile_timeline_allow_anonymous,
-            max_empty_pages=effective_max_empty,
-            timeline_operation=timeline_operation,
+        request = self._profile_timeline_request(
+            users, timeline_operation, limit=limit, max_empty_pages=max_empty_pages, resume=resume
         )
-
         response = await self._runner.run_profile_tweets(request)
+        self._keep_target_cursors(timeline_operation, users, response)
 
         result = response.get("result") if isinstance(response, dict) else response
         tweets = [self._tweet_to_dict(t) for t in (getattr(result, "tweets", None) or [])]
+        if not tweets:
+            self._raise_when_refused(response, operation=save_operation)
 
         if save:
             name = save_name or self._build_save_name(save_operation, users=users)
             self._save_output(tweets, save_operation, save_format, save_name=name)
 
         return tweets
+
+    def _target_resume_key(self, operation: str, users: list[str]) -> str:
+        """The checkpoint key of a timeline or follower run: the operation and its profiles."""
+        from .resume import compute_query_hash
+
+        return compute_query_hash({"operation": operation, "users": sorted(str(u).strip().lower() for u in users)})
+
+    def _keep_target_cursors(self, operation: str, users: list[str], response: Any) -> None:
+        """Keep the cursor of each unfinished profile, so `resume=True` continues it; a finished run deletes them."""
+        from .resume import save_target_cursors
+
+        cursors = response.get("resume_cursors") if isinstance(response, dict) else None
+        save_target_cursors(self._resume_repo, self._target_resume_key(operation, users), dict(cursors or {}))
+
+    def _profile_timeline_request(
+        self,
+        users: list[str],
+        timeline_operation: str,
+        *,
+        limit: Optional[int],
+        max_empty_pages: Optional[int],
+        resume: bool,
+    ):
+        from .models import ProfileTimelineRequest
+        from .resume import load_target_cursors
+        from .user_identity import normalize_user_targets
+
+        resolved = normalize_user_targets(users=users)
+        return ProfileTimelineRequest(
+            targets=resolved.get("targets", []),
+            limit=limit,
+            resume=resume,
+            initial_cursors=(
+                load_target_cursors(self._resume_repo, self._target_resume_key(timeline_operation, users))
+                if resume else {}
+            ),
+            allow_anonymous=self._config.profile_timeline_allow_anonymous,
+            max_empty_pages=max_empty_pages or self._config.max_empty_pages,
+            timeline_operation=timeline_operation,
+            # When X stops an account in the middle of a profile, the cursor moves to another account. Off, the
+            # profile ended partial with no error while another account was free.
+            cursor_handoff=True,
+        )
+
+    def _follows_request(
+        self,
+        users: list[str],
+        follow_type: str,
+        *,
+        limit: Optional[int],
+        max_empty_pages: Optional[int],
+        resume: bool,
+        raw_json: bool,
+    ):
+        from .models import FollowsRequest
+        from .resume import load_target_cursors
+        from .user_identity import normalize_user_targets
+
+        resolved = normalize_user_targets(users=users)
+        return FollowsRequest(
+            targets=resolved.get("targets", []),
+            follow_type=follow_type,
+            limit=limit,
+            resume=resume,
+            initial_cursors=(
+                load_target_cursors(self._resume_repo, self._target_resume_key(follow_type, users))
+                if resume else {}
+            ),
+            raw_json=raw_json,
+            max_empty_pages=max_empty_pages or self._config.max_empty_pages,
+            cursor_handoff=True,
+        )
 
     # ── Followers / Following ───────────────────────────────────────────
 
@@ -685,7 +796,7 @@ class Scweet:
 
         Pass ``raw_json=True`` to include the full GraphQL payload under a ``raw`` key.
         """
-        return asyncio.run(
+        return self._run_sync(
             self.aget_followers(
                 users, limit=limit, max_empty_pages=max_empty_pages,
                 resume=resume, raw_json=raw_json, save=save, save_format=save_format,
@@ -728,7 +839,7 @@ class Scweet:
 
         Pass ``raw_json=True`` to include the full GraphQL payload under a ``raw`` key.
         """
-        return asyncio.run(
+        return self._run_sync(
             self.aget_following(
                 users, limit=limit, max_empty_pages=max_empty_pages,
                 resume=resume, raw_json=raw_json, save=save, save_format=save_format,
@@ -771,7 +882,7 @@ class Scweet:
 
         Pass ``raw_json=True`` to include the full GraphQL payload under a ``raw`` key.
         """
-        return asyncio.run(
+        return self._run_sync(
             self.aget_verified_followers(
                 users, limit=limit, max_empty_pages=max_empty_pages,
                 resume=resume, raw_json=raw_json, save=save, save_format=save_format,
@@ -811,24 +922,15 @@ class Scweet:
         save_format: Optional[str] = None,
         save_name: Optional[str] = None,
     ) -> list[dict]:
-        from .models import FollowsRequest
-        from .user_identity import normalize_user_targets
-
-        resolved = normalize_user_targets(users=users)
-        targets = resolved.get("targets", [])
-        effective_max_empty = max_empty_pages or self._config.max_empty_pages
-        request = FollowsRequest(
-            targets=targets,
-            follow_type=follow_type,
-            limit=limit,
-            resume=resume,
-            raw_json=raw_json,
-            max_empty_pages=effective_max_empty,
+        request = self._follows_request(
+            users, follow_type, limit=limit, max_empty_pages=max_empty_pages, resume=resume, raw_json=raw_json
         )
-
         response = await self._runner.run_follows(request)
+        self._keep_target_cursors(follow_type, users, response)
 
         items = self._extract_follows_items(response)
+        if not items:
+            self._raise_when_refused(response, operation=follow_type)
 
         if save:
             name = save_name or self._build_save_name(follow_type, users=users)
@@ -856,7 +958,7 @@ class Scweet:
         Pass ``user_ids`` to look up numeric rest ids. ``users`` and ``user_ids``
         can combine; the rows keep the input order where possible.
         """
-        return asyncio.run(
+        return self._run_sync(
             self.aget_user_info(
                 users, user_ids=user_ids, save=save, save_format=save_format, save_name=save_name,
             )
@@ -884,7 +986,7 @@ class Scweet:
             request = ProfileRequest(handles=handles, targets=targets)
 
             response = await self._runner.run_profiles(request)
-            items.extend(self._extract_items(response))
+            items.extend(self._extract_items_or_raise(response, operation="user_info"))
 
         ids = [str(u).strip() for u in (user_ids or []) if str(u).strip()]
         if ids:
@@ -921,7 +1023,7 @@ class Scweet:
         A missing or deleted tweet gives no row and no error. Pass
         ``raw_json=True`` to return the raw API JSON instead of normalized dicts.
         """
-        return asyncio.run(
+        return self._run_sync(
             self.aget_tweet_info(
                 tweet_ids, raw_json=raw_json, save=save, save_format=save_format, save_name=save_name,
             )
@@ -971,7 +1073,7 @@ class Scweet:
         The focal tweet itself is not a reply, so it gives no row. Pass
         ``raw_json=True`` to return the raw API JSON instead of normalized dicts.
         """
-        return asyncio.run(
+        return self._run_sync(
             self.aget_tweet_replies(
                 tweet_id, limit=limit, max_empty_pages=max_empty_pages,
                 raw_json=raw_json, save=save, save_format=save_format, save_name=save_name,
@@ -1001,7 +1103,7 @@ class Scweet:
         )
 
         response = await self._runner.run_tweet_replies(request)
-        items = self._extract_items(response)
+        items = self._extract_items_or_raise(response, operation="tweet_replies")
 
         if save:
             name = save_name or self._build_save_name("tweet_replies")
@@ -1024,7 +1126,7 @@ class Scweet:
 
         Pass ``raw_json=True`` to return the raw API JSON instead of normalized dicts.
         """
-        return asyncio.run(
+        return self._run_sync(
             self.aget_reposters(
                 tweet_id, limit=limit, max_empty_pages=max_empty_pages,
                 raw_json=raw_json, save=save, save_format=save_format, save_name=save_name,
@@ -1054,7 +1156,7 @@ class Scweet:
         )
 
         response = await self._runner.run_reposters(request)
-        items = self._extract_items(response)
+        items = self._extract_items_or_raise(response, operation="reposters")
 
         if save:
             name = save_name or self._build_save_name("reposters")
@@ -1079,7 +1181,7 @@ class Scweet:
 
         Pass ``raw_json=True`` to return the raw API JSON instead of normalized dicts.
         """
-        return asyncio.run(
+        return self._run_sync(
             self.asearch_users(
                 query, limit=limit, max_empty_pages=max_empty_pages,
                 raw_json=raw_json, save=save, save_format=save_format, save_name=save_name,
@@ -1109,7 +1211,7 @@ class Scweet:
         )
 
         response = await self._runner.run_search_users(request)
-        items = self._extract_items(response)
+        items = self._extract_items_or_raise(response, operation="search_users")
 
         if save:
             name = save_name or self._build_save_name("search_users", query=query)
@@ -1122,7 +1224,7 @@ class Scweet:
 
         Each dict has: ``name``, ``context``, ``trend_id``, and ``raw``.
         """
-        return asyncio.run(self.aget_trending())
+        return self._run_sync(self.aget_trending())
 
     async def aget_trending(self) -> list[dict]:
         """Async variant of :meth:`get_trending`."""
@@ -1132,6 +1234,497 @@ class Scweet:
         )
 
     # ── Output helpers ──────────────────────────────────────────────────
+
+    # ── Streaming: rows as they arrive ──────────────────────────────────
+    #
+    # Each method below yields one row at a time, while the run continues in the background. A run of any size
+    # therefore holds no list of its rows. The buffer between the run and the consumer is
+    # ``config.stream_buffer_pages`` pages: when the consumer is slow, the run waits, and a consumer that stops
+    # early spends no more requests than that buffer. With ``save=True`` each page goes to the file as it
+    # arrives, so a crash keeps every page before it.
+
+    async def aiter_search(
+        self,
+        query: str = "",
+        *,
+        since: Optional[str] = None,
+        until: Optional[str] = None,
+        # Structured filters (all optional, merged with query):
+        all_words: Optional[list[str]] = None,
+        any_words: Optional[list[str]] = None,
+        exact_phrases: Optional[list[str]] = None,
+        exclude_words: Optional[list[str]] = None,
+        hashtags_any: Optional[list[str]] = None,
+        hashtags_exclude: Optional[list[str]] = None,
+        from_users: Optional[list[str]] = None,
+        to_users: Optional[list[str]] = None,
+        mentioning_users: Optional[list[str]] = None,
+        tweet_type: Optional[str] = None,
+        verified_only: Optional[bool] = None,
+        blue_verified_only: Optional[bool] = None,
+        has_images: Optional[bool] = None,
+        has_videos: Optional[bool] = None,
+        has_links: Optional[bool] = None,
+        has_mentions: Optional[bool] = None,
+        has_hashtags: Optional[bool] = None,
+        min_likes: Optional[int] = None,
+        min_replies: Optional[int] = None,
+        min_retweets: Optional[int] = None,
+        place: Optional[str] = None,
+        geocode: Optional[str] = None,
+        near: Optional[str] = None,
+        within: Optional[str] = None,
+        # Standard params:
+        lang: Optional[str] = None,
+        display_type: str = "Latest",
+        limit: Optional[int] = None,
+        max_empty_pages: Optional[int] = None,
+        resume: bool = False,
+        save: bool = False,
+        save_format: Optional[str] = None,
+        save_name: Optional[str] = None,
+    ) -> AsyncIterator[dict]:
+        """Search tweets, and yield each tweet as its page arrives. The async twin of :meth:`iter_search`.
+
+        The arguments and the rows are those of :meth:`search`. Use it with ``async for``. To stop early and
+        release the accounts at once, close the generator, for example with ``contextlib.aclosing``
+        (Python 3.10+) or ``await stream.aclose()``.
+        """
+        search_request, since, until = self._search_request(
+            query,
+            since=since,
+            until=until,
+            all_words=all_words,
+            any_words=any_words,
+            exact_phrases=exact_phrases,
+            exclude_words=exclude_words,
+            hashtags_any=hashtags_any,
+            hashtags_exclude=hashtags_exclude,
+            from_users=from_users,
+            to_users=to_users,
+            mentioning_users=mentioning_users,
+            tweet_type=tweet_type,
+            verified_only=verified_only,
+            blue_verified_only=blue_verified_only,
+            has_images=has_images,
+            has_videos=has_videos,
+            has_links=has_links,
+            has_mentions=has_mentions,
+            has_hashtags=has_hashtags,
+            min_likes=min_likes,
+            min_replies=min_replies,
+            min_retweets=min_retweets,
+            place=place,
+            geocode=geocode,
+            near=near,
+            within=within,
+            lang=lang,
+            display_type=display_type,
+            limit=limit,
+            max_empty_pages=max_empty_pages,
+            resume=resume,
+        )
+        name = save_name or self._build_save_name("search", query=query, since=since, until=until, from_users=from_users)
+
+        async def start_run(on_page):
+            return await self._runner.run_search(search_request, on_tweets_batch=on_page, keep_tweets=False)
+
+        async for row in self._stream(start_run, "search", save=save, save_format=save_format, save_name=name):
+            yield row
+
+    def iter_search(
+        self,
+        query: str = "",
+        *,
+        since: Optional[str] = None,
+        until: Optional[str] = None,
+        # Structured filters (all optional, merged with query):
+        all_words: Optional[list[str]] = None,
+        any_words: Optional[list[str]] = None,
+        exact_phrases: Optional[list[str]] = None,
+        exclude_words: Optional[list[str]] = None,
+        hashtags_any: Optional[list[str]] = None,
+        hashtags_exclude: Optional[list[str]] = None,
+        from_users: Optional[list[str]] = None,
+        to_users: Optional[list[str]] = None,
+        mentioning_users: Optional[list[str]] = None,
+        tweet_type: Optional[str] = None,
+        verified_only: Optional[bool] = None,
+        blue_verified_only: Optional[bool] = None,
+        has_images: Optional[bool] = None,
+        has_videos: Optional[bool] = None,
+        has_links: Optional[bool] = None,
+        has_mentions: Optional[bool] = None,
+        has_hashtags: Optional[bool] = None,
+        min_likes: Optional[int] = None,
+        min_replies: Optional[int] = None,
+        min_retweets: Optional[int] = None,
+        place: Optional[str] = None,
+        geocode: Optional[str] = None,
+        near: Optional[str] = None,
+        within: Optional[str] = None,
+        # Standard params:
+        lang: Optional[str] = None,
+        display_type: str = "Latest",
+        limit: Optional[int] = None,
+        max_empty_pages: Optional[int] = None,
+        resume: bool = False,
+        save: bool = False,
+        save_format: Optional[str] = None,
+        save_name: Optional[str] = None,
+    ) -> Iterator[dict]:
+        """Search tweets, and yield each tweet as its page arrives.
+
+        The arguments and the rows are those of :meth:`search`, but the tweets come one at a time, and the run
+        holds no list of them, so the memory stays flat for any ``limit``::
+
+            for tweet in s.iter_search("bitcoin", limit=50_000, save=True):
+                print(tweet["tweet_id"])
+
+        Stop with ``break`` at any time: the run stops, and the accounts are released before the loop ends. It
+        also works inside Jupyter, where :meth:`search` cannot start its own event loop.
+        """
+        return self._iterate(lambda: self.aiter_search(
+            query,
+                since=since,
+                until=until,
+                all_words=all_words,
+                any_words=any_words,
+                exact_phrases=exact_phrases,
+                exclude_words=exclude_words,
+                hashtags_any=hashtags_any,
+                hashtags_exclude=hashtags_exclude,
+                from_users=from_users,
+                to_users=to_users,
+                mentioning_users=mentioning_users,
+                tweet_type=tweet_type,
+                verified_only=verified_only,
+                blue_verified_only=blue_verified_only,
+                has_images=has_images,
+                has_videos=has_videos,
+                has_links=has_links,
+                has_mentions=has_mentions,
+                has_hashtags=has_hashtags,
+                min_likes=min_likes,
+                min_replies=min_replies,
+                min_retweets=min_retweets,
+                place=place,
+                geocode=geocode,
+                near=near,
+                within=within,
+                lang=lang,
+                display_type=display_type,
+                limit=limit,
+                max_empty_pages=max_empty_pages,
+                resume=resume,
+                save=save,
+                save_format=save_format,
+                save_name=save_name,
+        ))
+
+    async def aiter_profile_tweets(
+        self,
+        users: list[str],
+        *,
+        limit: Optional[int] = None,
+        max_empty_pages: Optional[int] = None,
+        resume: bool = False,
+        include_replies: bool = False,
+        save: bool = False,
+        save_format: Optional[str] = None,
+        save_name: Optional[str] = None,
+    ) -> AsyncIterator[dict]:
+        """Yield the tweets of user timelines as each page arrives. The async twin of :meth:`iter_profile_tweets`."""
+        operation = "profile_timeline_with_replies" if include_replies else "profile_timeline"
+        async for row in self._stream_profile_timeline(
+            users, operation, "profile_tweets", limit=limit, max_empty_pages=max_empty_pages, resume=resume,
+            save=save, save_format=save_format, save_name=save_name,
+        ):
+            yield row
+
+    def iter_profile_tweets(
+        self,
+        users: list[str],
+        *,
+        limit: Optional[int] = None,
+        max_empty_pages: Optional[int] = None,
+        resume: bool = False,
+        include_replies: bool = False,
+        save: bool = False,
+        save_format: Optional[str] = None,
+        save_name: Optional[str] = None,
+    ) -> Iterator[dict]:
+        """Yield the tweets of user timelines as each page arrives. The rows are those of :meth:`get_profile_tweets`."""
+        return self._iterate(lambda: self.aiter_profile_tweets(
+            users, limit=limit, max_empty_pages=max_empty_pages, resume=resume, include_replies=include_replies,
+            save=save, save_format=save_format, save_name=save_name,
+        ))
+
+    async def aiter_profile_media(
+        self,
+        users: list[str],
+        *,
+        limit: Optional[int] = None,
+        max_empty_pages: Optional[int] = None,
+        resume: bool = False,
+        save: bool = False,
+        save_format: Optional[str] = None,
+        save_name: Optional[str] = None,
+    ) -> AsyncIterator[dict]:
+        """Yield the media tweets of user timelines as each page arrives. The async twin of :meth:`iter_profile_media`."""
+        async for row in self._stream_profile_timeline(
+            users, "profile_media", "profile_media", limit=limit, max_empty_pages=max_empty_pages, resume=resume,
+            save=save, save_format=save_format, save_name=save_name,
+        ):
+            yield row
+
+    def iter_profile_media(
+        self,
+        users: list[str],
+        *,
+        limit: Optional[int] = None,
+        max_empty_pages: Optional[int] = None,
+        resume: bool = False,
+        save: bool = False,
+        save_format: Optional[str] = None,
+        save_name: Optional[str] = None,
+    ) -> Iterator[dict]:
+        """Yield the media tweets of user timelines as each page arrives. The rows are those of :meth:`get_profile_media`."""
+        return self._iterate(lambda: self.aiter_profile_media(
+            users, limit=limit, max_empty_pages=max_empty_pages, resume=resume,
+            save=save, save_format=save_format, save_name=save_name,
+        ))
+
+    async def aiter_followers(
+        self,
+        users: list[str],
+        *,
+        limit: Optional[int] = None,
+        max_empty_pages: Optional[int] = None,
+        resume: bool = False,
+        raw_json: bool = False,
+        save: bool = False,
+        save_format: Optional[str] = None,
+        save_name: Optional[str] = None,
+    ) -> AsyncIterator[dict]:
+        """Yield the followers of the given users as each page arrives. The async twin of :meth:`iter_followers`."""
+        async for row in self._stream_follows(
+            users, "followers", limit=limit, max_empty_pages=max_empty_pages, resume=resume, raw_json=raw_json,
+            save=save, save_format=save_format, save_name=save_name,
+        ):
+            yield row
+
+    def iter_followers(
+        self,
+        users: list[str],
+        *,
+        limit: Optional[int] = None,
+        max_empty_pages: Optional[int] = None,
+        resume: bool = False,
+        raw_json: bool = False,
+        save: bool = False,
+        save_format: Optional[str] = None,
+        save_name: Optional[str] = None,
+    ) -> Iterator[dict]:
+        """Yield the followers of the given users as each page arrives. The rows are those of :meth:`get_followers`."""
+        return self._iterate(lambda: self.aiter_followers(
+            users, limit=limit, max_empty_pages=max_empty_pages, resume=resume, raw_json=raw_json,
+            save=save, save_format=save_format, save_name=save_name,
+        ))
+
+    async def aiter_following(
+        self,
+        users: list[str],
+        *,
+        limit: Optional[int] = None,
+        max_empty_pages: Optional[int] = None,
+        resume: bool = False,
+        raw_json: bool = False,
+        save: bool = False,
+        save_format: Optional[str] = None,
+        save_name: Optional[str] = None,
+    ) -> AsyncIterator[dict]:
+        """Yield the followed accounts of the given users as each page arrives. The async twin of :meth:`iter_following`."""
+        async for row in self._stream_follows(
+            users, "following", limit=limit, max_empty_pages=max_empty_pages, resume=resume, raw_json=raw_json,
+            save=save, save_format=save_format, save_name=save_name,
+        ):
+            yield row
+
+    def iter_following(
+        self,
+        users: list[str],
+        *,
+        limit: Optional[int] = None,
+        max_empty_pages: Optional[int] = None,
+        resume: bool = False,
+        raw_json: bool = False,
+        save: bool = False,
+        save_format: Optional[str] = None,
+        save_name: Optional[str] = None,
+    ) -> Iterator[dict]:
+        """Yield the followed accounts of the given users as each page arrives. The rows are those of :meth:`get_following`."""
+        return self._iterate(lambda: self.aiter_following(
+            users, limit=limit, max_empty_pages=max_empty_pages, resume=resume, raw_json=raw_json,
+            save=save, save_format=save_format, save_name=save_name,
+        ))
+
+    async def aiter_verified_followers(
+        self,
+        users: list[str],
+        *,
+        limit: Optional[int] = None,
+        max_empty_pages: Optional[int] = None,
+        resume: bool = False,
+        raw_json: bool = False,
+        save: bool = False,
+        save_format: Optional[str] = None,
+        save_name: Optional[str] = None,
+    ) -> AsyncIterator[dict]:
+        """Yield the verified followers of the given users as each page arrives. The async twin of :meth:`iter_verified_followers`."""
+        async for row in self._stream_follows(
+            users, "verified_followers", limit=limit, max_empty_pages=max_empty_pages, resume=resume, raw_json=raw_json,
+            save=save, save_format=save_format, save_name=save_name,
+        ):
+            yield row
+
+    def iter_verified_followers(
+        self,
+        users: list[str],
+        *,
+        limit: Optional[int] = None,
+        max_empty_pages: Optional[int] = None,
+        resume: bool = False,
+        raw_json: bool = False,
+        save: bool = False,
+        save_format: Optional[str] = None,
+        save_name: Optional[str] = None,
+    ) -> Iterator[dict]:
+        """Yield the verified followers of the given users as each page arrives. The rows are those of :meth:`get_verified_followers`."""
+        return self._iterate(lambda: self.aiter_verified_followers(
+            users, limit=limit, max_empty_pages=max_empty_pages, resume=resume, raw_json=raw_json,
+            save=save, save_format=save_format, save_name=save_name,
+        ))
+
+    async def _stream_profile_timeline(
+        self,
+        users: list[str],
+        timeline_operation: str,
+        save_operation: str,
+        *,
+        limit: Optional[int],
+        max_empty_pages: Optional[int],
+        resume: bool,
+        save: bool,
+        save_format: Optional[str],
+        save_name: Optional[str],
+    ) -> AsyncIterator[dict]:
+        request = self._profile_timeline_request(
+            users, timeline_operation, limit=limit, max_empty_pages=max_empty_pages, resume=resume
+        )
+
+        async def start_run(on_page):
+            response = await self._runner.run_profile_tweets(request, on_tweets_page=on_page, keep_tweets=False)
+            self._keep_target_cursors(timeline_operation, users, response)
+            return response
+
+        name = save_name or self._build_save_name(save_operation, users=users)
+        async for row in self._stream(start_run, save_operation, save=save, save_format=save_format, save_name=name):
+            yield row
+
+    async def _stream_follows(
+        self,
+        users: list[str],
+        follow_type: str,
+        *,
+        limit: Optional[int],
+        max_empty_pages: Optional[int],
+        resume: bool,
+        raw_json: bool,
+        save: bool,
+        save_format: Optional[str],
+        save_name: Optional[str],
+    ) -> AsyncIterator[dict]:
+        request = self._follows_request(
+            users, follow_type, limit=limit, max_empty_pages=max_empty_pages, resume=resume, raw_json=raw_json
+        )
+
+        async def start_run(on_page):
+            response = await self._runner.run_follows(request, on_follows_page=on_page, keep_follows=False)
+            self._keep_target_cursors(follow_type, users, response)
+            return response
+
+        name = save_name or self._build_save_name(follow_type, users=users)
+        async for row in self._stream(start_run, follow_type, save=save, save_format=save_format, save_name=name):
+            yield row
+
+    async def _stream(
+        self,
+        start_run: Callable[[Callable], Any],
+        operation: str,
+        *,
+        save: bool,
+        save_format: Optional[str],
+        save_name: Optional[str],
+    ) -> AsyncIterator[dict]:
+        from .streaming import stream_pages
+
+        saver = _PageSaver(self, operation, save_format, save_name) if save else None
+        delivered = 0
+
+        async def start(on_page):
+            async def on_rows(rows: list) -> None:
+                nonlocal delivered
+                dict_rows = [self._tweet_to_dict(row) for row in rows]
+                if saver is not None:
+                    saver(dict_rows)
+                delivered += len(dict_rows)
+                await on_page(dict_rows)
+
+            response = await start_run(on_rows)
+            if delivered == 0:
+                self._raise_when_refused(response, operation=operation)
+            return response
+
+        async for row in stream_pages(start, lambda row: row, buffer_pages=self._config.stream_buffer_pages):
+            yield row
+        if saver is not None:
+            saver.finish()
+
+    def _iterate(self, make_stream: Callable[[], AsyncIterator[dict]]) -> Iterator[dict]:
+        from .streaming import iterate_in_thread
+
+        buffer_rows = self._config.stream_buffer_pages * self._config.api_page_size
+        return iterate_in_thread(make_stream, buffer_rows=buffer_rows)
+
+    @staticmethod
+    def _run_sync(coro: Any) -> Any:
+        """Run a coroutine to its end from synchronous code.
+
+        `asyncio.run` refuses to start where an event loop already runs in the thread, as in Jupyter, and the
+        error did not say what to do. There the coroutine runs on its own loop in a separate thread.
+        """
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return asyncio.run(coro)
+
+        import threading
+
+        outcome: dict[str, Any] = {}
+
+        def target() -> None:
+            try:
+                outcome["value"] = asyncio.run(coro)
+            except BaseException as exc:  # noqa: BLE001 - raised again in the caller thread
+                outcome["error"] = exc
+
+        worker = threading.Thread(target=target, name="scweet-sync", daemon=True)
+        worker.start()
+        worker.join()
+        if "error" in outcome:
+            raise outcome["error"]
+        return outcome.get("value")
 
     @staticmethod
     def _row_kind(row: dict) -> tuple[str, Optional[str]]:
@@ -1202,14 +1795,23 @@ class Scweet:
         if not rows:
             logger.warning("save=True but no results to write for operation '%s'", operation)
             return
+        base, fmt = self._resolve_save_target(rows[0], operation, save_format, save_name)
+        self._write_saved_rows(base, fmt, rows, operation)
 
+    def _resolve_save_target(
+        self, first_row: dict, operation: str, save_format: Optional[str], save_name: Optional[str]
+    ) -> tuple[str, str]:
+        """The base path (without extension) and the format of a save, from its first row."""
         fmt = (save_format or self._config.save_format or "csv").lower().strip()
         save_dir = self._config.save_dir or "outputs"
         os.makedirs(save_dir, exist_ok=True)
 
         if save_name:
             # Strip extension if user provided one
-            base_name = save_name.rsplit(".", 1)[0] if "." in save_name else save_name
+            # Strip only an extension of a save format: `elon.musk` and `elon.dev` are two names, and the
+            # default name of a query with a dot holds one too.
+            stem, dot, ext = save_name.rpartition(".")
+            base_name = stem if dot and stem and ext.lower() in {"csv", "json"} else save_name
         else:
             base_name = operation
 
@@ -1217,12 +1819,16 @@ class Scweet:
         # Every save appends, and the default name of a profile method is the handle only. A file that already
         # holds another kind of row keeps its rows, and this save goes to a file named after the operation.
         held = self._kind_of_saved_file(base, fmt)
-        if held is not None and held != self._row_kind(rows[0]):
+        if held is not None and held != self._row_kind(first_row):
             logger.warning(
                 "%s already holds another kind of row; the %s rows go to %s_%s", base, operation, base, operation
             )
             base = f"{base}_{operation}"
+        return base, fmt
 
+    def _write_saved_rows(
+        self, base: str, fmt: str, rows: list[dict], operation: str, *, log_level: int = logging.INFO
+    ) -> None:
         if fmt in ("csv", "both"):
             from .outputs import TWEET_COLUMN_ORDER, USER_COLUMN_ORDER, write_csv_auto_header
             _tweet_ops = {"search", "profile_tweets", "profile_media", "tweet_info", "tweet_replies"}
@@ -1238,13 +1844,13 @@ class Scweet:
                 preferred_order = None
             path = f"{base}.csv"
             write_csv_auto_header(path, csv_rows, mode="a", preferred_order=preferred_order)
-            logger.info("Saved %d rows to %s", len(rows), path)
+            logger.log(log_level, "Saved %d rows to %s", len(rows), path)
 
         if fmt in ("json", "both"):
             from .outputs import write_json_auto_append
             path = f"{base}.json"
             write_json_auto_append(path, rows, mode="a")
-            logger.info("Saved %d rows to %s", len(rows), path)
+            logger.log(log_level, "Saved %d rows to %s", len(rows), path)
 
     @staticmethod
     def _tweet_to_dict(tweet: Any) -> dict:
@@ -1289,13 +1895,26 @@ class Scweet:
         of X, and a silent empty list reads as "this data does not exist".
         """
         items = Scweet._extract_items(response)
-        status = response.get("status_code") if isinstance(response, dict) else None
-        if not items and status not in (None, 200):
-            from .exceptions import EngineError
-
-            message = f"X refused {operation} (HTTP {status}), and no rows arrived."
-            raise EngineError(message + (f" {hint}" if hint else " Retry."))
+        if not items:
+            Scweet._raise_when_refused(response, operation=operation, hint=hint)
         return items
+
+    @staticmethod
+    def _raise_when_refused(response: Any, *, operation: str, hint: str = "") -> None:
+        """Raise when no row came and the status is not 200, so a refusal never reads as "this data is empty"."""
+        status = response.get("status_code") if isinstance(response, dict) else None
+        if status in (None, 200):
+            return
+        from .exceptions import AccountPoolExhausted, EngineError
+
+        detail = str(response.get("detail") or "") if isinstance(response, dict) else ""
+        if "no eligible account" in detail.lower():
+            raise AccountPoolExhausted(
+                f"No account could serve {operation}: every account rests, holds a lease, or failed. "
+                "Add an account, or wait for the cooldowns to expire."
+            )
+        message = f"X refused {operation} (HTTP {status}), and no rows arrived."
+        raise EngineError(message + (f" {hint}" if hint else " Retry."))
 
     @staticmethod
     def _extract_follows_items(response: Any) -> list[dict]:
@@ -1313,3 +1932,40 @@ class Scweet:
         if isinstance(items, list):
             return items
         return []
+
+
+class _PageSaver:
+    """Appends each page of a streamed run to its save file as the page arrives.
+
+    The run saves its resume checkpoint after the page callback returns, and this saver writes inside that callback,
+    so the file never lags the checkpoint. A crash keeps every page that came before it.
+    """
+
+    def __init__(
+        self, client: "Scweet", operation: str, save_format: Optional[str], save_name: Optional[str]
+    ) -> None:
+        self._client = client
+        self._operation = operation
+        self._save_format = save_format
+        self._save_name = save_name
+        self._target: Optional[tuple[str, str]] = None
+        self.rows = 0
+
+    def __call__(self, rows: list[dict]) -> None:
+        if not rows:
+            return
+        if self._target is None:
+            self._target = self._client._resolve_save_target(
+                rows[0], self._operation, self._save_format, self._save_name
+            )
+        base, fmt = self._target
+        self._client._write_saved_rows(base, fmt, rows, self._operation, log_level=logging.DEBUG)
+        self.rows += len(rows)
+
+    def finish(self) -> None:
+        if self._target is None:
+            logger.warning("save=True but no results to write for operation '%s'", self._operation)
+            return
+        base, fmt = self._target
+        extensions = {"csv": ".csv", "json": ".json", "both": ".csv and .json"}
+        logger.info("Saved %d rows to %s%s", self.rows, base, extensions.get(fmt, ""))

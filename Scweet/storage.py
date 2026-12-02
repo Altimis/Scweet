@@ -68,25 +68,27 @@ def _ensure_schema(engine: Engine) -> None:
         # PRAGMA table_info columns: cid, name, type, notnull, dflt_value, pk
         return any(str(row[1]) == column for row in rows)
 
+    # Each additive column of the accounts table, with its SQLite type.
+    added_columns = (("proxy_json", "TEXT"), ("first_used_at", "REAL"))
     with engine.begin() as conn:
-        try:
-            needs_proxy = not _has_column(conn, "accounts", "proxy_json")
-        except Exception:
-            # If PRAGMA fails for any reason, don't block library usage.
-            return
-        if not needs_proxy:
-            return
-
-        try:
-            conn.exec_driver_sql("ALTER TABLE accounts ADD COLUMN proxy_json TEXT")
-        except Exception:
-            # Another process may have raced to add the column. Re-check before failing.
+        for column, sql_type in added_columns:
             try:
-                if _has_column(conn, "accounts", "proxy_json"):
-                    return
+                missing = not _has_column(conn, "accounts", column)
             except Exception:
-                pass
-            raise
+                # If PRAGMA fails for any reason, don't block library usage.
+                return
+            if not missing:
+                continue
+            try:
+                conn.exec_driver_sql(f"ALTER TABLE accounts ADD COLUMN {column} {sql_type}")
+            except Exception:
+                # Another process may have raced to add the column. Re-check before failing.
+                try:
+                    if _has_column(conn, "accounts", column):
+                        continue
+                except Exception:
+                    pass
+                raise
 
 
 @contextmanager

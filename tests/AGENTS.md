@@ -1,4 +1,4 @@
-The tests for the package. 52 files and 531 tests. They pass in about 130 seconds. The test
+The tests for the package. 71 files and 622 tests. They pass in about 20 seconds. The test
 dependencies are in `requirements-dev.txt`; the async tests fail without `pytest-asyncio`.
 
 > This document uses ASD-STE100 Simplified Technical English.
@@ -47,10 +47,17 @@ These are measured facts about this suite, not opinions.
 2. **A test asserts that a run across several intervals fills its order.** `tests/test_interval_subdivision.py`
    holds 12 tests with a fake page source: the fill, the cost of a narrow interval, the proof that `Top` must
    not narrow, and one interval for each account.
-3. **No test asserts that a limit is a boundary, and that is deliberate.** Measured on 2026-09-04: a limit of
+3. **A test asserts that a run continues through the rate-limit window of X.**
+   `tests/test_a_run_continues_through_a_rate_limit_window.py` plays the window of X with a period of 1 s, so a
+   run with one account must cross three windows. Its fake engine sends the headers `x-rate-limit-remaining` and
+   `x-rate-limit-reset`; a fake that omits them cannot see this class of defect.
+4. **A test of a stream must read the state inside the event loop.** At its end, `asyncio.run` cancels every task
+   that remains, so a run that a closed stream left alive looks stopped when the test reads it after
+   `asyncio.run` returns. `tests/test_a_stream_holds_no_list_and_stops_its_run.py` reads it before.
+5. **No test asserts that a limit is a boundary, and that is deliberate.** Measured on 2026-09-04: a limit of
    2,000 returned 2,340. The user owns the data, so the overshoot stays, and
    `test_runner_treats_limit_as_stop_signal_and_keeps_overshoot_from_last_page` pins that behaviour.
-4. **`tests/fixtures/` holds the captured answers of X.** Each file is a real capture, scrubbed of every
+6. **`tests/fixtures/` holds the captured answers of X.** Each file is a real capture, scrubbed of every
    cookie and token: the tweet shapes (plain, quote, reply, retweet, animated image, native video), a
    profile, a follower row, one page per M4 operation (tweet lookup, conversation, reposters, user
    batch, people search, explore page, media and with-replies timelines), the chunk-map region of the
@@ -60,7 +67,10 @@ These are measured facts about this suite, not opinions.
    fails when one of those fields changes. A small answer also lives inline in the test that reads it,
    for example `LOCKED_ERROR` in `tests/test_locked_account.py`. Copy a real answer, never an invented
    shape.
-5. **`tests/test_integration.py` never runs in CI.** The workflow passes
+7. **`tests/test_integration.py` takes the accounts from `COOKIES_JSON` and extra settings from
+   `SCWEET_LIVE_CONFIG`.** Give each account record its own `proxy`, so the test leaves from the exit that the account
+   always uses, and give a young account a longer gap, for example `'{"min_delay_s": 2.5}'`.
+8. **`tests/test_integration.py` never runs in CI.** The workflow passes
    `--ignore=tests/test_integration.py`. So the only tests that touch a real account run when a person
    remembers. State in a pull request whether you ran them.
 

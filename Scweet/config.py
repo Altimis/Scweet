@@ -22,6 +22,9 @@ class ScweetConfig(BaseModel):
     # Output
     save_dir: str = "outputs"
     save_format: str = "csv"  # "csv" | "json" | "both"
+    # The pages that an iter_* method holds between the run and the consumer. When the consumer is slower, the
+    # run waits, so a consumer that stops early spends at most this many pages and one in flight per account.
+    stream_buffer_pages: int = Field(default=2, ge=1)
 
     # HTTP tuning
     api_http_mode: ApiHttpMode = ApiHttpMode.AUTO
@@ -49,15 +52,40 @@ class ScweetConfig(BaseModel):
     # The graph endpoint allows 50 requests in a window, and X restricts an account there more easily than
     # at a search (measured 2026-09-07), so the followers paths keep a margin of 5.
     relationship_window_request_limit: int = Field(default=45, ge=1)
+    # X allows 150 profile requests (user lookups and timelines) in a window for each account, measured
+    # 2026-09-07. The user-info and timeline paths keep a margin of 5.
+    profile_window_request_limit: int = Field(default=145, ge=1)
 
     # Advanced
     enable_wal: bool = True
     busy_timeout_ms: int = Field(default=5000, ge=0)
+    # Turn off "Hide sensitive content" in the search settings of each account before its first search. A search
+    # with the filter on returned 15 posts where it returned 40 without it (2 pages, measured 2026-11-17). It writes
+    # a setting of the account, so it is off unless the user turns it on.
+    show_sensitive_content: bool = False
+    # Ramp the search of a young account: the age counts from the first use by Scweet. Each stage is (age in hours,
+    # pages a day, share of the window, seconds between two requests). A new X session that searches in bursts on
+    # its first day risks a suspension. These are starting values, not a measurement, and an old account that Scweet
+    # uses for the first time also ramps, so the ramp is off unless the user turns it on.
+    young_account_ramp: bool = False
+    young_account_ramp_stages: list[tuple[float, int, float, float]] = [
+        (24, 20, 0.10, 2.5), (48, 40, 0.10, 2.5), (72, 60, 0.15, 2.0), (96, 100, 0.20, 2.0),
+        (120, 150, 0.25, 1.5), (168, 200, 0.30, 1.5), (240, 300, 0.40, 1.5), (336, 450, 0.60, 1.0),
+    ]
+    # How long a search waits for an account to return when every account rests and tasks remain. X allows 50
+    # searches in 15 minutes for each account, so a window resets within 900s; 0 ends the run at the first window.
+    run_wait_max_s: float = Field(default=1200.0, ge=0.0)
     lease_ttl_s: int = Field(default=120, ge=1)
     lease_heartbeat_s: float = Field(default=30.0, ge=0.0)
     cooldown_default_s: float = Field(default=120.0, ge=0.0)
     transient_cooldown_s: float = Field(default=120.0, ge=0.0)
     auth_cooldown_s: float = Field(default=30 * 24 * 60 * 60, ge=0.0)
+    # X refused every search of the account with HTTP 200 and no timeline. The rest is long, because a refusal
+    # repeats for each query of that account.
+    search_refused_cooldown_s: float = Field(default=6 * 3600, ge=0.0)
+    # X suspended the account (verify_credentials says so). It rests long, and it still returns after this time,
+    # because X restores some accounts.
+    suspended_cooldown_s: float = Field(default=7 * 24 * 3600, ge=0.0)
     # A locked account needs the user at x.com/account/access; the account retries each hour until then.
     locked_cooldown_s: float = Field(default=3600.0, ge=0.0)
     cooldown_jitter_s: float = Field(default=10.0, ge=0.0)
@@ -107,6 +135,9 @@ class ScweetConfig(BaseModel):
     manifest_update_on_init: bool = False
     # Read fresh query ids from the bundle of X at startup. Or call refresh_manifest() at any time.
     manifest_scrape_on_init: bool = False
+    # Read the query ids and the search switches from X again when the last live read is older than this. The web
+    # client takes both from X each day; the bundled manifest differs from it. 0 turns the refresh off.
+    manifest_auto_refresh_s: float = Field(default=86400.0, ge=0.0)
 
     @field_validator("api_http_mode", mode="before")
     @classmethod

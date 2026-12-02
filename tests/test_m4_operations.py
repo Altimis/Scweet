@@ -113,7 +113,8 @@ def test_tweet_replies_parse_every_reply_and_skip_the_focal_tweet():
     records, cursor = _engine()._extract_conversation_tweets_and_cursor(
         _fixture("tweet_detail_page.json"), focal_tweet_id=FOCAL_TWEET_ID
     )
-    assert len(records) == 41
+    # 41 items minus the 5 ads that X puts in the modules of replies (test_an_ad_is_never_a_row.py).
+    assert len(records) == 36
     assert FOCAL_TWEET_ID not in {record.tweet_id for record in records}
     first = records[0]
     assert first.tweet_id == "2098932881007759623"
@@ -155,7 +156,8 @@ def test_get_tweet_replies_walks_the_bottom_cursor():
     engine._graphql_get = fake_graphql_get
     request = TweetRepliesRequest(tweet_id=FOCAL_TWEET_ID, max_empty_pages=1)
     response = asyncio.run(engine.get_tweet_replies(request))
-    assert len(response["items"]) == 41
+    # 41 items minus the 5 ads that X puts in the modules of replies (test_an_ad_is_never_a_row.py).
+    assert len(response["items"]) == 36
     assert response["items"][0]["tweet_id"] == "2098932881007759623"
     assert cursors[0] is None
     assert cursors[1] is not None and cursors[1].endswith("Qm90dG9tAAA")

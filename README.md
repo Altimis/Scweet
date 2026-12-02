@@ -143,6 +143,15 @@ tweets = s.search("ethereum", limit=100, save=True)   # save=True writes a CSV
 
 > All methods have async variants: `asearch()`, `aget_profile_tweets()`, `aget_followers()`, etc.
 
+For a large run, stream the rows: each one arrives as its page arrives, and the memory stays flat for any `limit`.
+
+```python
+for tweet in s.iter_search("bitcoin", limit=50_000, save=True):   # save=True writes each page as it arrives
+    print(tweet["tweet_id"])
+```
+
+`iter_profile_tweets()`, `iter_followers()` and the others work the same way, and `aiter_*` streams with `async for`.
+
 ---
 
 ## Common tasks
