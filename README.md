@@ -89,6 +89,12 @@ s = Scweet(auth_token="YOUR_AUTH_TOKEN",
 
 With several accounts or a rotating proxy, see [Multiple accounts & proxies](#multiple-accounts--proxies).
 
+Our proxy sponsor, [Swiftproxy](https://www.swiftproxy.net/?ref=Scweet), offers rotating and static residential proxies with flexible geo-targeting, non-expiring traffic and free testing. The code `PROXY90` gives 10% off.
+
+<p align="center">
+  <a href="https://www.swiftproxy.net/?ref=Scweet"><img src="assets/sponsors/swiftproxy.png" alt="Swiftproxy: residential proxies for X data collection. Promo code PROXY90" width="560"></a>
+</p>
+
 ---
 
 ## What you can scrape
