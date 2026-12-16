@@ -1,0 +1,23 @@
+# Scweet
+
+> Scweet scrapes X (Twitter) without the official API: tweets and posts from search, profile timelines, replies, and follower and following lists. It is an open-source Python library and CLI that uses your own X accounts, and a hosted scraper on Apify that needs no X account and works as a tool for AI agents (MCP, LangChain, CrewAI).
+
+- Library: `pip install -U Scweet` (MIT licence, Python 3.9 and later).
+- Hosted scraper: https://apify.com/altimis/scweet (pay for each result, free trial, no X account or proxy).
+- MCP tool address of the hosted scraper: https://mcp.apify.com/?tools=altimis/scweet
+
+## Docs
+
+- [Home and quickstart](https://altimis.github.io/Scweet/): install, the `auth_token`, the first search.
+- [Use Scweet with AI agents](https://altimis.github.io/Scweet/guides/use-with-ai-agents/): MCP for Claude, Cursor and VS Code, LangChain, CrewAI.
+- [Scrape tweets without the API](https://altimis.github.io/Scweet/guides/scrape-tweets-without-api/): search by keyword, hashtag, user and date.
+- [Scrape followers and following](https://altimis.github.io/Scweet/guides/scrape-followers/): the three lists of a profile, to CSV.
+- [Replace snscrape and twint](https://altimis.github.io/Scweet/guides/snscrape-twint-alternative/): the same jobs with Scweet.
+- [Read X accounts after Nitter](https://altimis.github.io/Scweet/guides/nitter-alternative/): profile timelines without Nitter.
+- [Full reference](https://altimis.github.io/Scweet/documentation/): every method, parameter and field of a row.
+
+## Optional
+
+- [All docs in one file](https://altimis.github.io/Scweet/llms-full.txt)
+- [Changelog](https://altimis.github.io/Scweet/changelog/)
+- [Source code](https://github.com/Altimis/Scweet)

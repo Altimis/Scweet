@@ -1,0 +1,2232 @@
+# Scweet: the full documentation
+
+Every page of https://altimis.github.io/Scweet/ in the order of its menu.
+
+---
+
+Source: index.md
+
+# Scweet
+
+Scrape Twitter / X without the official API. Tweets, profiles, followers and trends, from Python or the
+command line.
+
+[Get started](#quickstart){ .md-button .md-button--primary }
+[Full reference](documentation.md){ .md-button }
+
+---
+
+## Two ways to run it
+
+### Hosted — nothing to manage
+
+The same engine runs on Apify. You need no X accounts, no cookies and no proxies. Configure a job in your
+browser, or call it from your code, and export the result. A free tier is included.
+
+[Run Scweet on Apify](https://apify.com/altimis/scweet?fpr=a40q9&fp_sid=docs){ .md-button }
+
+### Self-hosted — full control
+
+You bring your own X accounts and proxies, and you run the code inside your own infrastructure.
+
+---
+
+## Quickstart
+
+**1. Install**
+
+```bash
+pip install -U Scweet
+```
+
+**2. Get your `auth_token`**
+
+Log in to [x.com](https://x.com), open the developer tools with `F12`, then read
+**Application → Cookies → `https://x.com`** and copy the value of `auth_token`.
+
+That one value is all you need. Scweet builds the rest.
+
+!!! warning "Use a dedicated account"
+    Never use your personal account. X can lock an account that sends many requests.
+
+**3. Scrape**
+
+```python
+from Scweet import Scweet
+
+s = Scweet(auth_token="YOUR_AUTH_TOKEN")
+tweets = s.search("bitcoin", limit=100)
+
+for tweet in tweets:
+    print(tweet["text"])
+```
+
+On the next run you need no credential, because Scweet keeps the account in a local state file:
+
+```python
+s = Scweet()
+tweets = s.search("ethereum", limit=100, save=True)   # save=True writes a CSV
+```
+
+!!! tip "Always set `limit`"
+    Without it, a run continues until the account reaches its daily cap.
+
+---
+
+## What you can read
+
+| Operation | Method |
+|---|---|
+| Tweets from a search | `search()` |
+| Tweets of a profile | `get_profile_tweets()` |
+| Media of a profile | `get_profile_media()` |
+| One tweet by its id | `get_tweet_info()` |
+| The replies to a tweet | `get_tweet_replies()` |
+| The accounts that reposted a tweet | `get_reposters()` |
+| Followers, following, verified followers | `get_followers()`, `get_following()`, `get_verified_followers()` |
+| The profile of a user | `get_user_info()` |
+| A search for people | `search_users()` |
+| The trends of now | `get_trending()` |
+
+Each method has an async form with the prefix `a`, for example `asearch()`. Each one returns a
+`list[dict]`.
+
+For a large run, the search, the timelines and the follower lists also stream: `iter_search()`,
+`iter_profile_tweets()`, `iter_followers()` and the others yield each row as its page arrives, so the memory stays
+flat for any `limit`, and `save=True` writes each page as it arrives. The async forms are `aiter_search()` and the
+others, for `async for`.
+
+```python
+for tweet in s.iter_search("bitcoin", limit=50_000, save=True):
+    print(tweet["tweet_id"])
+```
+
+Read [the full reference](documentation.md) for every parameter.
+
+---
+
+## Next steps
+
+- [Add a proxy](documentation.md#account-setup) before you read a large volume.
+- [Stream the rows](documentation.md#streaming-rows-as-they-arrive) of a large run.
+- [Use several accounts](documentation.md#account-management-scweetdb) to read more in one day.
+- [Read the configuration](documentation.md#configuration-reference) for every setting.
+- [Read the errors](documentation.md#error-handling) that Scweet raises, and what each one means.
+- [Use the command line](documentation.md#cli) instead of Python.
+
+## Support
+
+- The code and the issues: [github.com/Altimis/Scweet](https://github.com/Altimis/Scweet)
+- The package: [pypi.org/project/scweet](https://pypi.org/project/scweet/)
+- The changes of each version: [changelog](changelog.md)
+
+---
+
+Source: guides/scrape-tweets-without-api.md
+
+# Scrape tweets in Python without the X API
+
+Scweet reads the tweets that the X website shows, with the cookie of an X account that you own. You need no API
+key and no developer account. This page takes you from the install to a CSV file of tweets.
+
+## 1. Install
+
+```bash
+pip install -U Scweet
+```
+
+Scweet runs on Python 3.9 to 3.14.
+
+## 2. Get the auth_token of an X account
+
+1. Log in to [x.com](https://x.com) in your browser.
+2. Open the developer tools with `F12`.
+3. Go to **Application → Cookies → `https://x.com`** and copy the value of `auth_token`.
+
+!!! warning "Use a dedicated account"
+    Never use your personal account. X can lock an account that sends many requests.
+
+## 3. Search tweets
+
+```python
+from Scweet import Scweet
+
+s = Scweet(auth_token="YOUR_AUTH_TOKEN")
+tweets = s.search("bitcoin", since="2026-11-01", limit=100)
+
+for tweet in tweets[:5]:
+    print(tweet["timestamp"], tweet["user"]["screen_name"], tweet["text"][:80])
+```
+
+Replace `YOUR_AUTH_TOKEN` with the value from step 2. Keep the quotes.
+
+Scweet keeps the account in a local state file, `scweet_state.db`. On the next run, `Scweet()` with no argument
+uses the same account.
+
+## 4. Filter the search
+
+Each filter of the advanced search of X is a keyword argument:
+
+```python
+tweets = s.search(
+    "AI agents",
+    lang="en",
+    min_likes=100,
+    tweet_type="originals_only",
+    since="2026-10-01",
+    limit=100,
+)
+```
+
+The operators of X also work inside the query, as you type them on x.com:
+
+```python
+tweets = s.search("from:NASA -filter:replies", since="2026-10-01", limit=100)
+```
+
+The [reference](../documentation.md#search-api) lists every filter.
+
+## 5. Save the tweets to CSV or JSON
+
+```python
+tweets = s.search("bitcoin", since="2026-11-01", limit=100, save=True, save_format="both")
+```
+
+Scweet writes two files to the folder `outputs/`, for example `bitcoin_2026-11-01_2026-11-20.csv` and `.json`. The
+name holds the query, the start date and the end date, which is today by default. A second run with the same name
+adds its rows to the end of the files. Give `save_name="my_file"` for a name of your choice.
+
+## 6. The same search from the command line
+
+```bash
+scweet --auth-token YOUR_AUTH_TOKEN search "bitcoin" --since 2026-11-01 --limit 100 --save
+```
+
+## The fields of a tweet
+
+| Field | Content |
+|---|---|
+| `tweet_id` | The id of the tweet |
+| `timestamp` | The time of the post, for example `Wed Nov 18 23:59:45 +0000 2026` |
+| `text` | The full text |
+| `user` | The author: `screen_name`, `name`, `followers_count` |
+| `likes`, `retweets`, `comments`, `quotes`, `views` | The counts of engagement |
+| `tweet_url` | The link to the tweet |
+| `media` | The links of the images and the videos |
+
+The [reference](../documentation.md#tweet-record) gives every field.
+
+## Limits
+
+- Always set `limit`. With no limit, a run continues until the account reaches its daily cap.
+- One account reads a limited number of pages in each period. For more volume, add more accounts with a
+  `cookies.json` file. The [reference](../documentation.md#account-setup) shows how.
+
+## Without your own accounts
+
+The same engine also runs as a hosted service on Apify. You need no X account, no cookie and no proxy:
+[run Scweet on Apify](https://apify.com/altimis/scweet?fpr=a40q9&fp_sid=guidetweets).
+
+---
+
+Source: guides/snscrape-twint-alternative.md
+
+# An snscrape and twint alternative that works in 2026
+
+snscrape and twint were the usual tools to scrape X (Twitter) without the API. On a current Python, neither of
+them runs. This page shows what happens, and how to move each command and each script to Scweet.
+
+## What happens today
+
+Tested on 2026-11-20, in a new virtual environment with Python 3.12.
+
+**snscrape 0.7.0.20230622**, the last release (2023-06-22), installs and then fails at import:
+
+```text
+$ pip install snscrape
+$ snscrape --max-results 5 twitter-search "bitcoin"
+AttributeError: 'FileFinder' object has no attribute 'find_module'
+```
+
+**twint 2.1.20**, the last release (2020-04-29), installs and then stops at start:
+
+```text
+$ pip install twint
+$ twint -s bitcoin --limit 5
+ModuleNotFoundError: No module named 'async_timeout'
+```
+
+After a manual `pip install async_timeout`, it stops at its own check of the Python version:
+
+```text
+$ twint -s bitcoin --limit 5
+[-] TWINT requires Python version 3.6+.
+```
+
+GitHub shows the twint repository as archived, so it is read-only. The last change to the snscrape repository is
+from 2023-11-15.
+
+## Install Scweet
+
+```bash
+pip install -U Scweet
+```
+
+Scweet needs the `auth_token` cookie of an X account that you own. The
+[first guide](scrape-tweets-without-api.md#2-get-the-auth_token-of-an-x-account) shows how to copy it.
+
+## The command map
+
+| Task | snscrape | twint | Scweet |
+|---|---|---|---|
+| Search | `snscrape twitter-search "bitcoin since:2026-11-01"` | `twint -s bitcoin --since 2026-11-01` | `scweet search "bitcoin" --since 2026-11-01 --limit 100 --save` |
+| Tweets of a profile | `snscrape twitter-user NASA` | `twint -u NASA` | `scweet profile-tweets NASA --limit 100 --save --save-name nasa_tweets` |
+| Followers | — | `twint -u NASA --followers` | `scweet followers NASA --limit 100 --save --save-name nasa_followers` |
+| Following | — | `twint -u NASA --following` | `scweet following NASA --limit 100 --save --save-name nasa_following` |
+| One tweet | `snscrape twitter-tweet 2090227249551483321` | — | `scweet tweet-info 2090227249551483321 --pretty` |
+| Save to a file | `--jsonl > tweets.jsonl` | `-o tweets.csv --csv` | `--save`, with `--save-format csv`, `json` or `both` |
+
+Each Scweet command starts with `scweet --auth-token YOUR_AUTH_TOKEN`. After the first run, Scweet keeps the
+account in its state file, and the option is no longer necessary.
+
+The command prints nothing by default. `--save` writes the rows to the folder `outputs/`, and `--pretty` prints
+them as JSON. Give each command its own `--save-name`, because a run adds its rows to the end of a file with the same
+name.
+
+## The code map
+
+A script that used the Python module of snscrape:
+
+```python
+import snscrape.modules.twitter as sntwitter
+
+for tweet in sntwitter.TwitterSearchScraper("bitcoin since:2026-11-01").get_items():
+    print(tweet.date, tweet.user.username, tweet.rawContent)
+```
+
+becomes:
+
+```python
+from Scweet import Scweet
+
+s = Scweet(auth_token="YOUR_AUTH_TOKEN")
+for tweet in s.search("bitcoin", since="2026-11-01", limit=100):
+    print(tweet["timestamp"], tweet["user"]["screen_name"], tweet["text"])
+```
+
+Each Scweet tweet is a `dict`. The names of the fields change as follows:
+
+| snscrape | Scweet |
+|---|---|
+| `tweet.id` | `tweet["tweet_id"]` (a string) |
+| `tweet.date` (a `datetime`) | `tweet["timestamp"]` (a string, for example `Wed Nov 18 23:59:45 +0000 2026`) |
+| `tweet.rawContent` | `tweet["text"]` |
+| `tweet.user.username` | `tweet["user"]["screen_name"]` |
+| `tweet.likeCount` | `tweet["likes"]` |
+| `tweet.retweetCount` | `tweet["retweets"]` |
+| `tweet.replyCount` | `tweet["comments"]` |
+| `tweet.quoteCount` | `tweet["quotes"]` |
+| `tweet.viewCount` | `tweet["views"]` |
+| `tweet.url` | `tweet["tweet_url"]` |
+
+To get a `datetime` again:
+
+```python
+from datetime import datetime
+
+when = datetime.strptime(tweet["timestamp"], "%a %b %d %H:%M:%S %z %Y")
+```
+
+## Two differences to know
+
+- **Set a limit.** snscrape stopped when the results ended. Scweet also stops there, but a broad search can
+  continue for a long time, so give `limit` or `--limit`.
+- **An account is necessary.** X shows search results only to a logged-in user, so Scweet sends each request with
+  the cookie of your account. Use a dedicated account, never your personal one.
+
+## Without your own accounts
+
+The same engine also runs as a hosted service on Apify. You need no X account, no cookie and no proxy:
+[run Scweet on Apify](https://apify.com/altimis/scweet?fpr=a40q9&fp_sid=guidesnscrape).
+
+---
+
+Source: guides/nitter-alternative.md
+
+# A Nitter alternative in Python: read X accounts and make an RSS feed
+
+Many people used Nitter to read X accounts without the X website, often through its RSS feeds. X sent
+cease-and-desist letters to the project in August and September 2026
+([TechCrunch, 2026-08-25](https://techcrunch.com/2026/08/25/x-sends-cease-and-desist-to-open-source-project-nitter-over-alleged-scraping/),
+[TechCrunch, 2026-09-15](https://techcrunch.com/2026/09/15/nitter-and-xcancel-are-dead-again-after-xs-latest-legal-actions/)).
+nitter.net and xcancel.com are offline, and GitHub shows the repository `zedeus/nitter` as archived.
+
+This page reads the same data from Python: the latest posts of a list of accounts, only the posts that are new
+since the last run, and an RSS file that a feed reader can open.
+
+## Install and log in
+
+```bash
+pip install -U Scweet
+```
+
+Scweet needs the `auth_token` cookie of an X account that you own. The
+[first guide](scrape-tweets-without-api.md#2-get-the-auth_token-of-an-x-account) shows how to copy it. Use a
+dedicated account, never your personal one.
+
+## Read the latest posts of several accounts
+
+```python
+from Scweet import Scweet
+
+s = Scweet(auth_token="YOUR_AUTH_TOKEN")
+posts = s.get_profile_tweets(["NASA", "SpaceX"], limit=40)
+
+for post in posts:
+    print(post["timestamp"], post["user"]["screen_name"], post["text"][:80])
+```
+
+To include the replies of the accounts, add `include_replies=True`.
+
+## Keep only the posts that are new since the last run
+
+The id of a post grows with time. So keep the highest id that you saw, and on the next run, keep only the posts
+with a higher id:
+
+```python
+import json
+from pathlib import Path
+
+from Scweet import Scweet
+
+seen_file = Path("last_seen.json")
+last_seen = json.loads(seen_file.read_text()) if seen_file.exists() else {}
+
+s = Scweet()  # the account from the state file of the first run
+for account in ["NASA", "SpaceX"]:
+    posts = s.get_profile_tweets([account], limit=20)
+    new = [p for p in posts if int(p["tweet_id"]) > last_seen.get(account, 0)]
+    for post in new:
+        print(account, post["tweet_url"])
+    if posts:
+        last_seen[account] = max(int(p["tweet_id"]) for p in posts)
+
+seen_file.write_text(json.dumps(last_seen))
+```
+
+Run the script on a schedule, for example with `cron` once an hour.
+
+## Write an RSS feed of an account
+
+This script writes `NASA.xml`, a standard RSS 2.0 file. Serve it from any web folder, or open it with a feed reader
+that reads local files.
+
+```python
+from datetime import datetime
+from email.utils import format_datetime
+import xml.etree.ElementTree as ET
+
+from Scweet import Scweet
+
+account = "NASA"
+s = Scweet()
+posts = s.get_profile_tweets([account], limit=20)
+
+rss = ET.Element("rss", version="2.0")
+channel = ET.SubElement(rss, "channel")
+ET.SubElement(channel, "title").text = f"@{account} on X"
+ET.SubElement(channel, "link").text = f"https://x.com/{account}"
+ET.SubElement(channel, "description").text = f"The latest posts of @{account}"
+
+for post in posts:
+    item = ET.SubElement(channel, "item")
+    ET.SubElement(item, "title").text = post["text"][:100]
+    ET.SubElement(item, "link").text = post["tweet_url"]
+    ET.SubElement(item, "guid").text = post["tweet_url"]
+    ET.SubElement(item, "description").text = post["text"]
+    when = datetime.strptime(post["timestamp"], "%a %b %d %H:%M:%S %z %Y")
+    ET.SubElement(item, "pubDate").text = format_datetime(when)
+
+ET.ElementTree(rss).write(f"{account}.xml", encoding="utf-8", xml_declaration=True)
+```
+
+## Read the mentions of an account
+
+Nitter also showed the posts that mention an account. A search gives the same:
+
+```python
+mentions = s.search("@NASA -from:NASA", since="2026-11-01", limit=100)
+```
+
+## Without your own accounts
+
+The same engine also runs as a hosted service on Apify. You need no X account, no cookie and no proxy:
+[run Scweet on Apify](https://apify.com/altimis/scweet?fpr=a40q9&fp_sid=guidenitter).
+
+---
+
+Source: guides/scrape-followers.md
+
+# Scrape Twitter followers and following in Python
+
+Scweet reads three lists of a public X profile: its followers, the profiles that it follows, and its verified
+followers. Each row is one profile, with its bio and its counts. This page exports the lists to CSV.
+
+## Install and log in
+
+```bash
+pip install -U Scweet
+```
+
+Scweet needs the `auth_token` cookie of an X account that you own. The
+[first guide](scrape-tweets-without-api.md#2-get-the-auth_token-of-an-x-account) shows how to copy it. Use a
+dedicated account, never your personal one.
+
+## Read the three lists
+
+```python
+from Scweet import Scweet
+
+s = Scweet(auth_token="YOUR_AUTH_TOKEN")
+
+followers = s.get_followers(["NASA"], limit=100)
+following = s.get_following(["NASA"], limit=100)
+verified = s.get_verified_followers(["NASA"], limit=100)
+
+for profile in followers[:5]:
+    print(profile["username"], profile["followers_count"], profile["description"][:60])
+```
+
+Each method also takes several profiles: `s.get_followers(["NASA", "SpaceX"], limit=200)`. The field `target` of
+each row names the profile of the list, and the field `type` names the list.
+
+## Save the lists to CSV
+
+```python
+followers = s.get_followers(["NASA"], limit=100, save=True, save_format="csv", save_name="nasa_followers")
+```
+
+For a long list, stream the profiles: each one arrives as its page arrives, each page goes to the file at once, and
+the memory stays flat.
+
+```python
+for profile in s.iter_followers(["NASA"], limit=50_000, save=True, save_name="nasa_followers"):
+    print(profile["username"])
+```
+
+Scweet writes `outputs/nasa_followers.csv`. Give each list its own `save_name`: a run adds its rows to the end of
+a file with the same name. From the command line:
+
+```bash
+scweet --auth-token YOUR_AUTH_TOKEN followers NASA --limit 100 --save --save-name nasa_followers
+scweet --auth-token YOUR_AUTH_TOKEN following NASA --limit 100 --save --save-name nasa_following
+scweet --auth-token YOUR_AUTH_TOKEN verified-followers NASA --limit 100 --save --save-name nasa_verified
+```
+
+## The fields of a profile
+
+| Field | Content |
+|---|---|
+| `username`, `name` | The handle and the display name |
+| `description` | The bio |
+| `location`, `url` | The location and the website of the bio |
+| `created_at` | The date when the profile joined X |
+| `followers_count`, `following_count`, `statuses_count` | The counts of followers, following and posts |
+| `verified`, `blue_verified`, `identity_verified` | The marks of verification |
+| `protected` | `True` for a private profile |
+| `profile_image_url` | The profile photo |
+
+The [reference](../documentation.md#user-record) gives every field.
+
+## Limits
+
+- **Set a limit.** A large profile has millions of followers. With no limit, a run continues until the account
+  reaches its daily cap.
+- **A list is slower than a search.** X allows fewer requests for followers than for tweets, so a large list takes
+  longer. For more volume, add more accounts with a `cookies.json` file, as the
+  [reference](../documentation.md#account-setup) shows.
+- **Only public profiles.** X shows no list of a protected profile.
+
+## Without your own accounts
+
+The same engine also runs as a hosted service on Apify. You need no X account, no cookie and no proxy:
+[run Scweet on Apify](https://apify.com/altimis/scweet?fpr=a40q9&fp_sid=guidefollowers).
+
+---
+
+Source: guides/use-with-ai-agents.md
+
+# Use Scweet with AI agents (MCP, LangChain, CrewAI)
+
+An AI agent can read live X (Twitter) data in two ways:
+
+- **The hosted scraper as a tool.** The agent calls the hosted Scweet through MCP or a framework tool. You need no
+  X account, no cookies and no proxies. Each run uses your Apify account.
+- **The library inside your own tool.** Your code calls the Python library with your own X accounts.
+
+The hosted scraper reads tweets and posts from X search (by keyword, hashtag, user or date), the tweets of a profile,
+the replies to a tweet, and follower and following lists.
+
+## Connect the hosted scraper through MCP
+
+The Apify MCP server exposes one tool for the scraper at this address:
+
+```text
+https://mcp.apify.com/?tools=altimis/scweet
+```
+
+At the first connection, your browser opens so you sign in to Apify and approve the access. No token goes into the
+configuration.
+
+**Claude Desktop and claude.ai:** open *Settings > Connectors*, select *Add custom connector*, and paste the address.
+
+**Cursor** (`~/.cursor/mcp.json`) and other clients with the `mcpServers` form:
+
+```json
+{
+  "mcpServers": {
+    "scweet": {
+      "url": "https://mcp.apify.com/?tools=altimis/scweet"
+    }
+  }
+}
+```
+
+**VS Code** (`.vscode/mcp.json`):
+
+```json
+{
+  "servers": {
+    "scweet": {
+      "type": "http",
+      "url": "https://mcp.apify.com/?tools=altimis/scweet"
+    }
+  }
+}
+```
+
+A client with no sign-in flow takes the header `"Authorization": "Bearer <APIFY_TOKEN>"` with your
+[Apify API token](https://console.apify.com/settings/integrations). Then ask the agent, for example: *"Get the 200
+latest posts about bitcoin in English from the last day."*
+
+## Call the hosted scraper from LangChain
+
+```bash
+pip install langchain-apify
+```
+
+```python
+import os
+
+from langchain_apify import ApifyActorsTool
+
+os.environ["APIFY_TOKEN"] = "YOUR_APIFY_TOKEN"
+
+tweets = ApifyActorsTool("altimis/scweet", mark_output_untrusted=False)
+rows = tweets.invoke({"run_input": {
+    "scrape": "tweets",
+    "search_terms": ["bitcoin lang:en"],
+    "search_sort": "Latest",
+    "max_items": 200,
+}})
+print(len(rows), rows[0]["text"])
+```
+
+Give `tweets` to an agent as one tool in its list. The tool reads the input form of the scraper, so the agent fills
+the fields: `search_terms` for a search, `urls` for profiles or tweets, `scrape: "followers"` for a follower list.
+
+## Call the hosted scraper from CrewAI
+
+```bash
+pip install 'crewai[tools]'
+```
+
+```python
+from crewai_tools import ApifyActorsTool
+
+tweets = ApifyActorsTool(actor_name="altimis/scweet")
+```
+
+Give `tweets` to an `Agent` in its `tools` list. The tool reads `APIFY_API_TOKEN` from the environment.
+
+## Use the library inside your own tool
+
+When you run your own X accounts, wrap a library call in a tool of your framework:
+
+```python
+from langchain_core.tools import tool
+from Scweet import Scweet
+
+s = Scweet(auth_token="YOUR_AUTH_TOKEN")
+
+
+@tool
+def search_x(query: str, limit: int = 100) -> list[dict]:
+    """Search X (Twitter) and return the tweets: text, author, time and counts."""
+    return s.search(query, limit=limit)
+```
+
+The [first guide](scrape-tweets-without-api.md) shows how to get the `auth_token`, and the
+[reference](../documentation.md) lists every method and every field of a row.
+
+## Which one to choose
+
+| | Hosted scraper | Library |
+|---|---|---|
+| X accounts and proxies | None | Your own |
+| Set-up | One address or one tool | Install, accounts, proxies |
+| Cost | Pay for each result ([pricing](https://apify.com/altimis/scweet?fpr=a40q9&fp_sid=docs-agents)) | Your accounts and proxies |
+| Best for | Agents, schedules, no maintenance | Full control inside your own infrastructure |
+
+---
+
+Source: documentation.md
+
+# Scweet v5 — Full Documentation
+
+Scweet is an **API-only** Twitter/X scraper built on the web GraphQL endpoints. It handles account pooling, rate limiting, cooldowns, resume, and output persistence — all backed by a local SQLite database.
+
+```bash
+pip install -U Scweet
+```
+
+```python
+from Scweet import Scweet, ScweetConfig, ScweetDB
+```
+
+**The constructor reaches no network by default.** It reads the local state file and returns, in about one
+second. Two things change that:
+
+- `manifest_scrape_on_init=True` reads the JavaScript bundles of X while the object is built, which takes a
+  few seconds more.
+- The first call of a read method builds the `x-client-transaction-id` header, and that reads a page of X.
+  The object does not build it before then.
+
+Both reads need the cookies of an account that X accepts. X answers its login page to any other request,
+and that page names no bundle and holds no marker. The client takes the cookies of the newest usable account
+in the state file, and it tries the next account when X rejects one.
+
+---
+
+## Account Setup
+
+Scweet needs the cookie of a logged-in X account to make authenticated requests. The first path uses one
+value; the other forms below add scale.
+
+### The first path: one auth_token
+
+1. Log into X in your browser.
+2. Open DevTools (F12) > Application > Cookies > `https://x.com`.
+3. Copy the `auth_token` value.
+
+```python
+s = Scweet(auth_token="YOUR_AUTH_TOKEN")
+```
+
+That one value is enough. Scweet builds the `ct0` (CSRF) token from it. Use a dedicated account, never
+your personal one.
+
+### More accounts, more scale: cookies.json
+
+For several accounts, and for a proxy per account, list them in a `cookies.json` file:
+
+```json
+[
+  { "username": "account1", "cookies": { "auth_token": "..." }, "proxy": "http://user1:pass1@host1:port1" },
+  { "username": "account2", "cookies": { "auth_token": "..." }, "proxy": "http://user2:pass2@host2:port2" }
+]
+```
+
+```python
+s = Scweet(cookies_file="cookies.json")
+```
+
+`ct0` is optional in each entry; Scweet bootstraps it from the `auth_token`. A file exported by a browser
+cookie extension (a list of `{"name": ..., "value": ...}` objects) is accepted too. The other credential
+forms — an inline `cookies=` dict, a colon-separated `accounts_file=`, and a `.env` file through
+`env_path=` — all reach the same store; see [Configuration reference](#configuration-reference).
+
+### The state file
+
+After the first run, the accounts live in a SQLite state file (`scweet_state.db` by default). A later run
+reuses them with no credential:
+
+```python
+s = Scweet()                 # reads scweet_state.db
+tweets = s.search("ethereum", limit=100)
+```
+
+Pass `db_path="path/to/state.db"` to choose the file. `db_path` is the location of that state, not a
+place where the tweets go; a run returns the tweets and, with `save=True`, writes them to the output
+directory.
+
+### A global proxy
+
+```python
+s = Scweet(auth_token="YOUR_AUTH_TOKEN", proxy="http://user:pass@proxy.example.com:8000")
+
+# Or through ScweetConfig — the same effect
+s = Scweet(auth_token="YOUR_AUTH_TOKEN", proxy="http://user:pass@proxy.example.com:8000")
+```
+
+### Proxy modes
+
+You control how each account reaches the network. There are four modes:
+
+1. **No proxy.** Requests go direct.
+2. **One global proxy.** Pass `proxy="http://user:pass@host:port"`. Every account shares it.
+3. **One proxy session per account.** Put `{session}` in the URL: `proxy="http://user,session-{session}:pass@host:port"`. Each account session replaces the placeholder with a unique token (letters and digits only), so a rotating provider pins one exit IP per account. A session that is built again after a transport failure gets a new token and a new exit IP, so a retry recovers instead of reaching the same dead exit. The replacement is a plain string substitution, so it works with any provider that names the session inside the URL — write your provider's own syntax around `{session}` (for example `...-session-{session}` or `...-sessid-{session}`). A provider that pins a session by port instead of by name needs mode 4.
+4. **A proxy per account.** Set `"proxy"` on the account record (in the cookies JSON, or with `set_account_proxy`). It overrides the global proxy for that account, and it can also contain `{session}`.
+
+### Option C: inline cookies
+
+Pass cookies directly — useful for scripts and one-off runs:
+
+```python
+# Single account
+s = Scweet(cookies={"auth_token": "...", "ct0": "..."})
+
+# Multiple accounts
+s = Scweet(cookies=[
+    {"auth_token": "tok1", "ct0": "ct0_1"},
+    {"auth_token": "tok2", "ct0": "ct0_2"},
+])
+```
+
+### How provisioning works
+
+When you create a `Scweet` instance, it **provisions** your accounts into a local SQLite database (`scweet_state.db` by default). This means your cookies are imported, validated, and stored so Scweet can manage them — tracking rate limits, cooldowns, daily caps, and lease state across requests.
+
+This happens automatically on init (`provision=True` by default). You provide cookies once, and Scweet handles the rest. If an account already exists in the DB (matched by username or auth_token), it's updated rather than duplicated.
+
+### Reuse existing DB
+
+Because accounts are persisted in SQLite, you don't need to provide cookies every time. After the first run, you can just point to the DB:
+
+```python
+s = Scweet(db_path="scweet_state.db")
+```
+
+This reuses your previously provisioned accounts with all their state (daily counters, cooldowns, etc.) intact.
+
+You can also skip provisioning entirely if you only want to work with accounts already in the DB:
+
+```python
+s = Scweet(db_path="scweet_state.db", provision=False)
+```
+
+---
+
+## Controlling Limits
+
+Every method that paginates (`search`, `search_users`, `get_profile_tweets`, `get_profile_media`, `get_tweet_replies`, `get_reposters`, `get_followers`, `get_following`, `get_verified_followers`) accepts a **`limit`** parameter — the maximum number of items to collect in that call. If omitted (`None`), scraping continues until results are exhausted or account daily caps are hit.
+
+**Always set a `limit`** to avoid burning through your account quota unexpectedly:
+
+```python
+tweets = s.search("python", limit=200)              # stop after 200 tweets
+tweets = s.get_profile_tweets(["elonmusk"], limit=100)
+users  = s.get_followers(["elonmusk"], limit=500)
+users  = s.get_following(["OpenAI"], limit=500)
+```
+
+There are two layers of limits:
+
+| Layer | Where | What it controls |
+|-------|-------|------------------|
+| **Per-call `limit`** | Method argument | Max items returned by a single call |
+| **Account daily caps** | `ScweetConfig` | Max API requests / tweets per account per UTC day |
+
+The per-call `limit` is what you should set in normal usage. The account daily caps (`daily_requests_limit`, `daily_tweets_limit`) are safety nets that protect your account from over-use across all calls in a day — see [Rate Limiting](#rate-limiting) in the config reference.
+
+`get_user_info` does not paginate (one API call per user), so it has no `limit` parameter.
+
+---
+
+## Search API
+
+### Basic search
+
+```python
+s = Scweet(cookies_file="cookies.json")
+
+# Defaults to last 30 days if since/until omitted — always set explicit dates for reproducibility
+tweets = s.search("python programming", limit=100)
+
+# Explicit date range
+tweets = s.search("python programming", since="2024-01-01", until="2024-02-01", limit=500)
+print(f"Found {len(tweets)} tweets")
+```
+
+Both `since` and `until` are optional. `since` defaults to **30 days ago**, `until` defaults to today. Always set explicit dates for reproducible results.
+
+### Structured filters
+
+All filters are optional and merge with the query string:
+
+```python
+tweets = s.search(
+    since="2024-01-01",
+    from_users=["elonmusk"],
+    min_likes=100,
+    has_images=True,
+    lang="en",
+    limit=200,
+)
+```
+
+Combining a query string with filters:
+
+```python
+tweets = s.search(
+    "AI tools",
+    since="2024-01-01",
+    from_users=["OpenAI"],
+    min_likes=50,
+    limit=100,
+)
+```
+
+#### Available filters
+
+| Parameter | Type | Description |
+|-----------|------|-------------|
+| `all_words` | `list[str]` | All words must appear (AND) |
+| `any_words` | `list[str]` | Any word can appear (OR) |
+| `exact_phrases` | `list[str]` | Exact phrase match |
+| `exclude_words` | `list[str]` | Exclude tweets with these words |
+| `hashtags_any` | `list[str]` | Match any of these hashtags |
+| `hashtags_exclude` | `list[str]` | Exclude these hashtags |
+| `from_users` | `list[str]` | Tweets from these users |
+| `to_users` | `list[str]` | Tweets to these users |
+| `mentioning_users` | `list[str]` | Tweets mentioning these users |
+| `tweet_type` | `str` | `all`, `originals_only`, `replies_only`, `retweets_only`, `exclude_replies`, `exclude_retweets` |
+| `verified_only` | `bool` | Verified accounts only |
+| `blue_verified_only` | `bool` | Blue verified only |
+| `has_images` | `bool` | Must contain images |
+| `has_videos` | `bool` | Must contain videos |
+| `has_links` | `bool` | Must contain links |
+| `has_mentions` | `bool` | Must contain mentions |
+| `has_hashtags` | `bool` | Must contain hashtags |
+| `min_likes` | `int` | Minimum likes |
+| `min_replies` | `int` | Minimum replies |
+| `min_retweets` | `int` | Minimum retweets |
+| `place` | `str` | Place filter |
+| `geocode` | `str` | Geocode filter (e.g., `"37.7749,-122.4194,10km"`) |
+| `near` | `str` | Near location |
+| `within` | `str` | Within radius (e.g., `"15mi"`) |
+
+#### Standard parameters
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `query` | `str` | `""` | Raw query string (Twitter search operators) |
+| `since` | `str` | 30 days ago | Start date (`YYYY-MM-DD`) |
+| `until` | `str` | today | End date (`YYYY-MM-DD`) |
+| `lang` | `str` | `None` | Language filter (e.g., `"en"`) |
+| `display_type` | `str` | `"Latest"` | `"Latest"` (chronological, fills a volume order) or `"Top"` (a ranked selection with far fewer tweets) |
+| `limit` | `int` | `None` | Max tweets to collect. `None` = no cap (scrapes until exhausted). **Recommended to always set.** |
+| `max_empty_pages` | `int` | config value | Stop after N consecutive empty pages |
+| `resume` | `bool` | `False` | Resume from last checkpoint |
+| `save` | `bool` | `False` | Save results to disk |
+| `save_format` | `str` | config value | `"csv"`, `"json"`, or `"both"` |
+| `save_name` | `str` | auto-generated | Base filename for saved output (without extension) |
+
+### Async variant
+
+```python
+tweets = await s.asearch("query", since="2024-01-01", limit=100)
+```
+
+---
+
+## Streaming: rows as they arrive
+
+The list methods return one list at the end of the run. For a large run, use the streaming twin: it yields each row as
+its page arrives, and the run holds no list of its rows, so the memory stays flat for any `limit`.
+
+```python
+for tweet in s.iter_search("bitcoin", since="2024-01-01", limit=50_000, save=True):
+    print(tweet["tweet_id"], tweet["text"])
+
+async for tweet in s.aiter_search("bitcoin", limit=1000):
+    ...
+```
+
+| List method | Streaming twin | Async streaming twin |
+|---|---|---|
+| `search()` | `iter_search()` | `aiter_search()` |
+| `get_profile_tweets()` | `iter_profile_tweets()` | `aiter_profile_tweets()` |
+| `get_profile_media()` | `iter_profile_media()` | `aiter_profile_media()` |
+| `get_followers()` | `iter_followers()` | `aiter_followers()` |
+| `get_following()` | `iter_following()` | `aiter_following()` |
+| `get_verified_followers()` | `iter_verified_followers()` | `aiter_verified_followers()` |
+
+Each twin takes the arguments of its list method and yields the same rows.
+
+- **Stop at any time.** A `break` stops the run, and the accounts are released before the loop ends. The run waits
+  when the consumer is slow, so it never reads more than `stream_buffer_pages` pages ahead of you, and a stop spends
+  no more requests than that. With `aiter_*`, close the stream to stop it at once: `contextlib.aclosing(...)`
+  (Python 3.10+) or `await stream.aclose()`.
+- **`save=True` writes each page as it arrives.** A crash or Ctrl+C keeps every page that came before it.
+- **The plain generator works in Jupyter.** It runs its event loop in a thread, so a running loop does not stop it.
+- **An error comes after the rows.** When the run fails, the loop first yields the rows that arrived, then raises.
+
+The CLI commands `search`, `profile-tweets`, `profile-media`, `followers`, `following` and `verified-followers` use
+the streaming twins: `--save` writes each page as it arrives, and `--pretty` prints the same JSON array as before.
+
+---
+
+## Profile Tweets
+
+Fetch tweets from user timelines:
+
+```python
+tweets = s.get_profile_tweets(["elonmusk", "OpenAI"], limit=100)
+
+# With options
+tweets = s.get_profile_tweets(
+    ["elonmusk"],
+    limit=500,
+    max_empty_pages=2,
+    save=True,
+    save_format="json",
+)
+```
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `users` | `list[str]` | *required* | Usernames or profile URLs |
+| `limit` | `int` | `None` | Max tweets to collect. `None` = no cap. **Recommended to always set.** |
+| `max_empty_pages` | `int` | config value | Stop after N consecutive empty pages |
+| `resume` | `bool` | `False` | Resume from last checkpoint |
+| `save` | `bool` | `False` | Save results to disk |
+| `save_format` | `str` | config value | `"csv"`, `"json"`, or `"both"` |
+| `save_name` | `str` | auto-generated | Base filename for saved output (without extension) |
+
+Two variants of the timeline:
+
+```python
+# The tweets AND the replies of the profile
+tweets = s.get_profile_tweets(["elonmusk"], limit=100, include_replies=True)
+
+# Only the tweets that carry an image or a video
+media = s.get_profile_media(["nasa"], limit=100)
+```
+
+Async: `await s.aget_profile_tweets(["elonmusk"], limit=100)` / `await s.aget_profile_media(["nasa"], limit=100)`
+
+---
+
+## Tweet Lookup & Replies
+
+Read full data for tweet ids you already hold — from an earlier scrape, a dataset, or a URL:
+
+```python
+# Up to 50 ids in one request
+tweets = s.get_tweet_info(["1866123456789", "1866123456790"])
+
+# The replies under one tweet
+replies = s.get_tweet_replies("1866123456789", limit=200)
+
+# The accounts that reposted one tweet
+reposters = s.get_reposters("1866123456789", limit=500)
+```
+
+- `get_tweet_info` returns the same tweet record as `search()`. A deleted or missing id gives no row and no error.
+- `get_tweet_replies` returns tweet records; the focal tweet itself is not in the list.
+- `get_reposters` returns user records with `type: "reposters"`.
+
+Each method takes `raw_json`, `save`, `save_format` and `save_name`; the paginating two also take `limit` and `max_empty_pages`. Async: `aget_tweet_info`, `aget_tweet_replies`, `aget_reposters`.
+
+---
+
+## Followers / Following
+
+```python
+# Followers
+users = s.get_followers(["elonmusk"], limit=1000)
+
+# Following
+users = s.get_following(["OpenAI"], limit=500)
+
+# Verified followers only
+users = s.get_verified_followers(["elonmusk"], limit=500)
+```
+
+All three methods share the parameters below and return the same user record.
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `users` | `list[str]` | *required* | Usernames or profile URLs |
+| `limit` | `int` | `None` | Max users to collect. `None` = no cap. **Recommended to always set.** |
+| `max_empty_pages` | `int` | config value | Stop after N consecutive empty pages |
+| `resume` | `bool` | `False` | Resume from last checkpoint |
+| `raw_json` | `bool` | `False` | Kept so that an older call still works. Each record already carries the full payload under `raw`. |
+| `save` | `bool` | `False` | Save results to disk |
+| `save_format` | `str` | config value | `"csv"`, `"json"`, or `"both"` |
+| `save_name` | `str` | auto-generated | Base filename for saved output (without extension) |
+
+### raw_json option
+
+Each follower, following and user-info record carries the curated fields and the full user payload of X under a
+`raw` key, with or without `raw_json`. The CSV holds `raw`, `target` and `type` as JSON text in their cells.
+
+```python
+users = s.get_followers(["elonmusk"], limit=100)
+# users[0]["raw"] contains the full GraphQL user object
+```
+
+Async: `await s.aget_followers(["elonmusk"], limit=500)` / `await s.aget_following(["OpenAI"], limit=500)` / `await s.aget_verified_followers(["elonmusk"], limit=500)`
+
+CLI: `scweet ... verified-followers elonmusk --limit 500 --save`
+
+---
+
+## User Info
+
+Fetch profile information for one or more users:
+
+```python
+profiles = s.get_user_info(["elonmusk", "OpenAI"])
+# Returns list of dicts with profile fields
+
+# By numeric id, up to 100 in one request; both inputs combine
+profiles = s.get_user_info(user_ids=["44196397", "783214"])
+```
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `users` | `list[str]` | `None` | Usernames or profile URLs |
+| `user_ids` | `list[str]` | `None` | Numeric rest ids; combines with `users` |
+| `save` | `bool` | `False` | Save results to disk |
+| `save_format` | `str` | config value | `"csv"`, `"json"`, or `"both"` |
+| `save_name` | `str` | auto-generated | Base filename for saved output (without extension) |
+
+Async: `await s.aget_user_info(["elonmusk"])`
+
+> X sometimes refuses the id lookup for a whole connection (HTTP 403). The call then raises an
+> error that names the refusal instead of returning an empty list. Retry later, or look the same
+> profiles up by username.
+
+---
+
+## Search Users
+
+Find accounts by keyword — the "People" tab of a search:
+
+```python
+people = s.search_users("python developer", limit=50)
+# User records, with type: "search_users"
+```
+
+Takes `limit`, `max_empty_pages`, `raw_json` and the save parameters. Async: `asearch_users`.
+
+---
+
+## Trending
+
+The trends of the explore page, one request:
+
+```python
+trends = s.get_trending()
+# [{"name": "...", "context": "1 day ago · Sports · 12K posts", "trend_id": "...", "raw": {...}}]
+```
+
+Async: `aget_trending`.
+
+---
+
+## Manifest Refresh
+
+X rotates its GraphQL query ids without notice, and a stale id answers 404 for every request from
+every account. Scweet reads fresh ids from X's own bundles — including the operations that live in
+lazy chunks, which a plain `main.js` scrape misses:
+
+```python
+s = Scweet(auth_token="...", manifest_scrape_on_init=True)   # refresh at startup
+
+changes = s.refresh_manifest()   # refresh at any moment
+# {"search_timeline": {"old": "KPSo2_UW...", "new": "aB3xY9..."}} — empty when current
+```
+
+```bash
+scweet refresh-manifest
+```
+
+When every search suddenly answers 404 while the accounts look healthy, refresh the manifest first:
+that 404 describes the request, not the credentials.
+
+---
+
+## Saving Results
+
+By default, results are returned in-memory only (`save=False`). To persist to disk:
+
+```python
+# Save as CSV (default format)
+tweets = s.search("query", since="2024-01-01", limit=200, save=True)
+
+# Save as JSON
+tweets = s.search("query", since="2024-01-01", limit=200, save=True, save_format="json")
+
+# Save both CSV and JSON
+tweets = s.search("query", since="2024-01-01", limit=200, save=True, save_format="both")
+```
+
+Output files are written to the `save_dir` directory (default: `"outputs"`). The default name of a search holds its query and its dates, for example `bitcoin_2026-11-01_2026-11-20.csv`. The default name of a method that takes profiles holds the handles, for example `NASA.csv`. A save adds its rows to the end of a file with the same name. When that file already holds another kind of row, tweets against profiles or followers against following, the save goes to a file named after the operation, for example `NASA_followers.csv`, and the log names it. Give `save_name` for a name of your choice.
+
+The default format can be set globally via `ScweetConfig(save_format="json")`.
+
+---
+
+## Output Schemas
+
+### Tweet record
+
+Returned by `search()` and `get_profile_tweets()`. One real row, with `raw` and the long text removed:
+
+```python
+{
+    "tweet_id": "2090227249551483321",
+    "text": "The text of the tweet",
+    "timestamp": "Wed Aug 19 23:59:45 +0000 2026",
+    "tweet_url": "https://x.com/bitcoinvaccine/status/2090227249551483321",
+    "user": {"screen_name": "bitcoinvaccine", "name": "bitcoin vaccine", "followers_count": 527},
+    "likes": 11, "retweets": 0, "comments": 3, "quotes": 0, "bookmarks": 1, "views": 355,
+    "lang": "ko",
+    "media": {"image_links": ["https://pbs.twimg.com/media/HQH6W7zaMAAurOm.jpg"], "video_links": []},
+    "hashtags": [], "mentions": [], "urls": [],
+    "is_quote": False, "is_retweet": False,
+    "quoted_tweet": None, "retweeted_tweet": None,
+    "in_reply_to_tweet_id": None, "in_reply_to_user": None,
+    "embedded_text": None, "emojis": None,
+    "raw": {"...": "the full answer of X"},
+}
+```
+
+Each method returns a `list` of these. The table below holds every field.
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `tweet_id` | `str` | Tweet ID |
+| `timestamp` | `str` | Post time — Twitter date string, e.g. `"Thu Mar 20 22:25:15 +0000 2025"` |
+| `user` | `dict` | Author: `{"screen_name": "elonmusk", "name": "Elon Musk"}` |
+| `text` | `str` | Full tweet text |
+| `likes` | `int` | Like count |
+| `retweets` | `int` | Retweet count |
+| `comments` | `int` | Reply count |
+| `tweet_url` | `str` | Permalink, e.g. `"https://x.com/user/status/123"` |
+| `media` | `dict \| None` | `{"image_links": [...], "video_links": [...]}` — `video_links` holds the highest-bitrate MP4 of each video |
+| `embedded_text` | `str \| None` | Text of the quoted or retweeted tweet — `None` for plain tweets |
+| `emojis` | `str \| None` | **Always `None`.** The field stays for a script written against version 4. Read the emoji from `text`. |
+| `raw` | `dict` | Full GraphQL payload |
+| `views` | `int \| None` | View count — `None` when X sends none |
+| `quotes` | `int \| None` | Quote count |
+| `bookmarks` | `int \| None` | Bookmark count |
+| `lang` | `str \| None` | Language code X assigned, e.g. `"en"` |
+| `hashtags` | `list[str]` | Hashtags, without the `#` |
+| `mentions` | `list[str]` | Mentioned screen names |
+| `urls` | `list[str]` | Expanded links in the tweet |
+| `in_reply_to_tweet_id` | `str \| None` | The tweet this one answers |
+| `in_reply_to_user` | `str \| None` | The screen name it answers |
+| `is_quote` | `bool` | The tweet quotes another tweet |
+| `is_retweet` | `bool` | The tweet is a retweet |
+| `quoted_tweet` | `dict \| None` | The quoted tweet, as a tweet record one level deep |
+| `retweeted_tweet` | `dict \| None` | The retweeted tweet, as a tweet record one level deep |
+
+The fields from `views` down arrived in 5.6.0. Every one is additive: a script written against an
+earlier version reads the same values from the fields above them. A count is `None` and never `0`
+when X sends no value, so a real zero stays a zero.
+
+`quoted_tweet` and `retweeted_tweet` nest one level only, and their own `raw` is `None`, because the
+`raw` of the parent already holds the nested payload. `embedded_text` keeps its old value: it reads
+the truncated text of X, so it can be shorter than the `text` of the nested record.
+
+**CSV output** flattens `user` and `media`: `user_screen_name`, `user_name`, and `image_links` become their own columns (in that order). JSON output and the Python return value preserve the nested structure above.
+
+### User record
+
+Returned by `get_followers()`, `get_following()`, `get_verified_followers()`, and `get_user_info()`.
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `user_id` | `str` | Twitter user ID |
+| `username` | `str` | Screen name / handle |
+| `name` | `str` | Display name |
+| `description` | `str` | Bio text |
+| `location` | `str \| None` | Self-reported location |
+| `created_at` | `str` | Account creation date (Twitter date string) |
+| `followers_count` | `int` | Follower count |
+| `following_count` | `int` | Following count |
+| `statuses_count` | `int` | Total tweets posted |
+| `favourites_count` | `int` | Total likes given |
+| `media_count` | `int` | Media tweet count |
+| `listed_count` | `int` | List membership count |
+| `verified` | `bool` | Legacy verified badge |
+| `blue_verified` | `bool` | Twitter Blue / paid verification |
+| `protected` | `bool` | Protected (private) account |
+| `profile_image_url` | `str` | Profile photo URL |
+| `profile_banner_url` | `str` | Banner image URL |
+| `url` | `str \| None` | Website URL set in bio |
+| `identity_verified` | `bool` | X confirmed the identity of the person |
+| `pinned_tweet_ids` | `list[str]` | The pinned tweet of the profile |
+| `description_urls` | `list[str]` | Expanded links inside the bio |
+| `raw` | `dict` | Full GraphQL payload |
+
+The counts above were `0` for every profile before 5.6.0. X stopped sending the flat `legacy` object
+and moved the counts into other nodes of the answer, and the parser read only the old place. Version
+5.6.0 reads both, so an older answer of X keeps working.
+
+**Followers / following only:** each record also has `type` (`"followers"`, `"following"` or `"verified_followers"`) and `target` (info about the queried account).
+
+**User info only:** each record has `input` (the queried input) instead of `type`/`target`. It also carries `raw`.
+
+---
+
+## Resume Interrupted Searches
+
+Resume a search from where it left off using SQLite cursor checkpoints:
+
+```python
+# First run — gets interrupted or completes partially
+tweets = s.search("query", since="2024-01-01", until="2024-06-01", limit=1000)
+
+# Resume — picks up from last saved checkpoint
+tweets = s.search("query", since="2024-01-01", until="2024-06-01", limit=1000, resume=True)
+```
+
+Every search keeps a checkpoint, also without `resume=True`, so the first run of an interrupted search is the one
+that writes it. The checkpoint holds each open interval of the run with its own cursor; `resume=True` continues
+exactly those intervals, from their cursors, inside the dates of the first run. A run that finishes deletes its
+checkpoint. The key is the whole request: the query, every filter, `lang`, `display_type`, and the dates as you gave
+them. Call `resume=True` with the same arguments.
+
+`get_profile_tweets`, `get_profile_media` and the follower methods also keep the cursor of each profile that did not
+finish, and `resume=True` continues each one from its cursor.
+
+---
+
+## Configuration Reference
+
+All fields have sensible defaults. Override with `ScweetConfig`:
+
+```python
+from Scweet import Scweet, ScweetConfig
+
+s = Scweet(
+    cookies_file="cookies.json",
+    config=ScweetConfig(
+        concurrency=3,
+        proxy="http://user:pass@host:port",
+        min_delay_s=2.0,
+    ),
+)
+```
+
+### Core
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `db_path` | `str` | `"scweet_state.db"` | SQLite state file path |
+| `proxy` | `str \| dict \| None` | `None` | HTTP proxy for API calls |
+| `concurrency` | `int` | `5` | Number of parallel workers |
+
+### Output
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `save_dir` | `str` | `"outputs"` | Default output directory |
+| `save_format` | `str` | `"csv"` | Default format: `"csv"`, `"json"`, or `"both"` |
+| `stream_buffer_pages` | `int` | `2` | The pages that an `iter_*` method holds between the run and your loop. When your loop is slower, the run waits, so a loop that stops early spends at most this many pages, plus one in flight for each account. |
+
+### HTTP Tuning
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `api_http_mode` | `str` | `"auto"` | HTTP mode: `"auto"`, `"async"`, `"sync"` |
+| `api_http_impersonate` | `str \| None` | `"chrome"` | Browser impersonation target for curl_cffi. `"chrome"` follows the newest Chrome fingerprint that the installed curl_cffi supports. |
+| `api_user_agent` | `str \| None` | `None` | Custom User-Agent string |
+| `request_404_retries` | `int` | `1` | Retries of a request that answers 404, after Scweet builds a fresh transaction id. X answers 404 when the id is stale, so one retry usually repairs the request. `0` stops the retry. |
+| `network_error_retries` | `int` | `2` | Retries of a request that fails in the network, for example a proxy timeout, when the proxy URL holds `{session}`. Each retry stays on the same account and uses a new session token, so it leaves from a new exit IP. A proxy URL without `{session}` does not retry. `0` stops the retry. |
+| `transaction_init_attempts` | `int` | `3` | Attempts to build the transaction id when the client starts. X refuses a request with no `x-client-transaction-id` header, so a failure here stops every request. |
+| `transaction_init_backoff_s` | `float` | `1.5` | Seconds between two attempts to build the transaction id. Each attempt waits this value multiplied by the number of the attempt. |
+
+### Batch Sizes
+
+One request of X carries several ids. These values hold the largest batch that each endpoint accepts.
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `tweet_lookup_batch_size` | `int` | `50` | Tweet ids in one request of `get_tweet_info()`. X accepts 50. |
+| `user_lookup_batch_size` | `int` | `100` | User ids in one request of `get_user_info(user_ids=…)`. X accepts 100. |
+| `trending_count` | `int` | `20` | Trends that `get_trending()` asks for. |
+
+### Rate Limiting
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `daily_requests_limit` | `int` | `300` | Max API requests per account per day |
+| `daily_tweets_limit` | `int` | `6000` | Max tweets per account per day |
+| `max_empty_pages` | `int` | `3` | Stop only after N **consecutive** empty result pages. X sends a stray empty page mid-stream, so a value of 1 loses the rest of the results. |
+| `api_page_size` | `int` | `20` | Tweets per API page (1-100) |
+| `window_request_limit` | `int` | `50` | Requests allowed per account per rate-limit window. X counts the total in a window, so a short run bursts this budget and waits nothing. |
+| `profile_window_request_limit` | `int` | `145` | Window budget for the user-info and profile-timeline paths. X allows 150 profile requests in a window for each account, so this budget keeps a margin of 5. These paths also stop an account at a `429`, a refusal or a lock, rest it, and continue on another account. |
+| `relationship_window_request_limit` | `int` | `45` | Window budget for the followers/following paths. X allows 50 there and restricts an account more easily than at a search, so this budget keeps a margin of 5. |
+| `rate_limit_window_s` | `float` | `900.0` | Length of the rate-limit window in seconds (X uses ~15 minutes) |
+| `min_delay_s` | `float` | `1.0` | Floor between two requests of one account, so a burst does not arrive at wire speed. `0` removes the floor; the window limit still respects X. |
+| `rate_limit_min_remaining` | `int` | `2` | Hand off an account when `x-rate-limit-remaining` falls to this value, and rest it until `x-rate-limit-reset`. The margin stops the account a few requests before X answers `429`, which loses a page. `0` hands off only when the window is fully spent. |
+| `requests_per_min` | `int` | `30` | **Deprecated.** The limiter paces to `window_request_limit` over `rate_limit_window_s`, not to a per-minute rate. Kept so an old config still loads. |
+
+### Advanced
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `enable_wal` | `bool` | `True` | SQLite WAL mode |
+| `busy_timeout_ms` | `int` | `5000` | SQLite busy timeout |
+| `lease_ttl_s` | `int` | `120` | Account lease time-to-live |
+| `lease_heartbeat_s` | `float` | `30.0` | Heartbeat interval for active leases |
+| `cooldown_default_s` | `float` | `120.0` | Default cooldown after rate limit |
+| `transient_cooldown_s` | `float` | `120.0` | Cooldown for transient errors (e.g., 404/stale query IDs) |
+| `auth_cooldown_s` | `float` | `2592000.0` | Cooldown when an account is **proven** dead (30 days). A 401/403 from a page gives only a short cooldown; the long block applies only after a self-lookup of the account's own handle also fails. |
+| `cooldown_jitter_s` | `float` | `10.0` | Random jitter added to cooldowns |
+| `locked_cooldown_s` | `float` | `3600.0` | Rest time for an account that X locked behind a human challenge (code 326 in a 200 answer). The log names the unlock page; the account returns after each rest, and the interval moves to another account. |
+| `pool_wait_max_s` | `float` | `120.0` | At the start of a run, when every account is on cooldown, wait up to this long for one to expire before failing. The run does not wait when no account can return in that time, for example when no account is usable. Set `0` to fail immediately. |
+| `run_wait_max_s` | `float` | `1200.0` | During a search, when every account rests for the rate limit of X and work remains, wait up to this long for the first account to return, then continue. X allows 50 searches in 15 minutes for each account, so one account and `limit=5000` need several windows. The log names the time of the next window. The run does not wait for an account that rests after a network or an auth failure. Set `0` to end the run at the first window. |
+| `search_refused_cooldown_s` | `float` | `21600.0` | Rest time for an account whose search X refused (HTTP 200 with an error and no timeline). X refuses every query of that account, so the rest is long, and the interval moves to another account. |
+| `show_sensitive_content` | `bool` | `False` | Turn off "Hide sensitive content" in the search settings of each account, once, before its first search. With the filter on, X hides posts from a search and from the replies of a tweet: 15 posts against 40 on 2 pages in one measurement. It changes a setting of your account, so it is off unless you turn it on. |
+| `young_account_ramp` | `bool` | `False` | Ramp the search of an account that Scweet uses for the first time: a share of the window, a page cap for the day, and a longer gap between two requests, which grow with the age of the account. New sessions that search in bursts on their first day risk a suspension. The age counts from the first use by Scweet, so an old account also ramps once. |
+| `young_account_ramp_stages` | `list` | — | 8 stages over 14 days. Each stage is `(age in hours, pages a day, share of the window, seconds between two requests)`, from `(24, 20, 0.10, 2.5)` to `(336, 450, 0.60, 1.0)`. These are starting values, not a measurement. |
+| `suspended_cooldown_s` | `float` | `604800.0` | Rest time for an account that X suspended. After a refusal, a 404, a 401 or a 403, Scweet asks `verify_credentials`, because a suspended account still answers a lookup of its own profile. The log names the suspension. |
+| `pool_wait_poll_s` | `float` | `5.0` | How often to retry leasing while waiting for a cooldown to expire |
+| `task_retry_base_s` | `int` | `1` | Base delay for task retry backoff |
+| `task_retry_max_s` | `int` | `30` | Max delay for task retry backoff |
+| `max_task_attempts` | `int` | `3` | Max retry attempts per task |
+| `max_fallback_attempts` | `int` | `3` | Max fallback attempts on failure |
+| `max_account_switches` | `int` | `2` | Max account switches per task |
+| `scheduler_min_interval_s` | `int` | `300` | Minimum time interval split (seconds) |
+| `n_splits` | `int` | `5` | Number of time interval splits for search. The run raises this to the account count when there are more accounts, so every account does work. |
+| `max_interval_depth` | `int` | `100` | How many times the run may continue a `Latest` interval when a cursor chain ends while tweets remain; it continues from the oldest tweet. A `Top` search is ranked, not in time order, so the run does not continue a `Top` interval (use `Latest` for a large volume). This is a safety backstop; the floor `scheduler_min_interval_s` and the result limit are the real bounds. `0` turns the continuation off. |
+| `priority` | `int` | `1` | Task priority |
+| `proxy_check_on_lease` | `bool` | `True` | Verify proxy connectivity before leasing. The check tries twice, and a failed check rests the account for `transient_cooldown_s`. |
+| `proxy_check_url` | `str` | `"https://x.com/robots.txt"` | URL for proxy check |
+| `proxy_check_timeout_s` | `float` | `10.0` | Timeout for proxy check |
+| `profile_timeline_allow_anonymous` | `bool` | `False` | Allow anonymous profile timeline requests |
+
+### Manifest (Query IDs)
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `manifest_url` | `str \| None` | `None` | Remote manifest URL for query IDs |
+| `manifest_ttl_s` | `int` | `3600` | Cache TTL for remote manifest |
+| `manifest_update_on_init` | `bool` | `False` | Fetch remote manifest on init |
+| `manifest_scrape_on_init` | `bool` | `False` | Scrape fresh query IDs from X on init |
+| `manifest_auto_refresh_s` | `float` | `86400.0` | Read the query ids and the search switches from X again when the last read is older than this, before a request. The web client of X reads both each day, and the bundled manifest differs from it. It needs one usable account, tries at most once an hour, and keeps the cached manifest when it fails. `0` turns it off. |
+
+---
+
+## Account Management (ScweetDB)
+
+`ScweetDB` provides direct access to the SQLite state for account inspection and management:
+
+```python
+from Scweet import ScweetDB
+
+db = ScweetDB("scweet_state.db")
+```
+
+### accounts_summary()
+
+```python
+summary = db.accounts_summary()
+# {"db_path": "...", "total": 5, "eligible": 3, "unusable": 1, "cooling_down": 1, ...}
+```
+
+### list_accounts()
+
+```python
+accounts = db.list_accounts(limit=10, eligible_only=True)
+# Returns list of account dicts with redacted secrets (fingerprints only)
+
+# Include cookie keys
+accounts = db.list_accounts(include_cookies=True)
+
+# Reveal full secrets (use with caution)
+accounts = db.list_accounts(reveal_secrets=True)
+```
+
+### get_account(username)
+
+```python
+account = db.get_account("my_account")
+```
+
+### repair_account(username)
+
+Reset cooldowns, clear leases, and optionally refresh auth tokens:
+
+```python
+result = db.repair_account("my_account")
+# {"updated": 1, "changes": ["cooldown_cleared", "lease_cleared", ...], ...}
+
+# Force token refresh even if auth material looks valid
+result = db.repair_account("my_account", force_refresh=True)
+```
+
+### reset_account_cooldowns()
+
+```python
+# Reset all account cooldowns
+db.reset_account_cooldowns()
+
+# Reset specific accounts
+db.reset_account_cooldowns(usernames=["account1", "account2"])
+
+# Include unusable accounts (reactivates them)
+db.reset_account_cooldowns(include_unusable=True)
+```
+
+### clear_leases()
+
+```python
+# Clear expired leases only (safe)
+db.clear_leases(expired_only=True)
+
+# Clear all leases
+db.clear_leases(expired_only=False)
+```
+
+### reset_daily_counters()
+
+```python
+db.reset_daily_counters()
+```
+
+### Other methods
+
+- `delete_account(username)` — Remove an account from the pool.
+- `set_account_proxy(username, proxy)` — Set or clear a per-account proxy override.
+- `mark_account_unusable(username)` — Mark an account as unusable (won't be leased).
+- `import_accounts_from_sources(...)` — Import accounts from files/cookies into the DB.
+- `collapse_duplicates_by_auth_token(dry_run=True)` — Find and merge duplicate accounts.
+- `get_checkpoint(query_hash)` / `clear_checkpoint(query_hash)` / `clear_all_checkpoints()` — Manage resume checkpoints.
+- `list_runs(limit=50)` / `last_run()` / `runs_summary()` — Inspect run history.
+
+---
+
+## Logging
+
+Scweet uses Python's standard `logging` module under the `"Scweet"` logger namespace. By default no output is produced (NullHandler — standard library practice). To see logs, configure a handler on the `"Scweet"` logger in your application:
+
+```python
+import logging
+
+logging.basicConfig(level=logging.INFO)
+# or target only Scweet:
+logging.getLogger("Scweet").setLevel(logging.INFO)
+logging.getLogger("Scweet").addHandler(logging.StreamHandler())
+```
+
+The CLI automatically sets up INFO-level logging to stderr. Pass `-v` / `--verbose` to the CLI for DEBUG-level output.
+
+---
+
+## Async Usage
+
+All public methods have async variants. Use them in async contexts:
+
+```python
+import asyncio
+from Scweet import Scweet
+
+async def main():
+    s = Scweet(cookies_file="cookies.json")
+
+    tweets = await s.asearch("query", since="2024-01-01", limit=100)
+    profiles = await s.aget_user_info(["elonmusk"])
+    followers = await s.aget_followers(["elonmusk"], limit=500)
+
+asyncio.run(main())
+```
+
+The sync methods (`search`, `get_followers`, etc.) wrap their async counterparts with `asyncio.run()`, so they cannot be called from within an already-running event loop.
+
+### No close needed
+
+`Scweet` and `ScweetDB` don't require explicit closing. HTTP sessions are created and closed per-request internally, and SQLite connections are scoped per-operation. You can create a `Scweet` instance, use it, and let it go out of scope — no resource leaks.
+
+---
+
+## Error Handling
+
+All Scweet methods raise exceptions on failure. Wrap calls in try/except to handle errors explicitly:
+
+```python
+from Scweet import Scweet, AccountPoolExhausted, RateLimitError, AuthError, NetworkError, RunFailed
+
+s = Scweet(cookies_file="cookies.json")
+
+try:
+    tweets = s.search("query")
+except AccountPoolExhausted as e:
+    print(f"No accounts available: {e}")
+except RateLimitError:
+    print("Rate limited — wait for cooldowns and retry")
+except AuthError:
+    print("Credentials expired — refresh your auth_token/ct0")
+except NetworkError:
+    print("Network issue — check your connection or proxy")
+except RunFailed as e:
+    print(f"Scrape failed: {e}")
+```
+
+This applies to all methods: `search`, `get_profile_tweets`, `get_followers`, `get_following`, and `get_user_info`.
+
+### Exception hierarchy
+
+All Scweet exceptions inherit from `ScweetError`, so you can catch everything with a single handler:
+
+```
+ScweetError                          # Base — catch-all
+  AccountPoolExhausted               # No eligible accounts (all cooled down / at daily limits)
+  ConfigError                        # A setting is invalid — raised before any request
+  ManifestError                      # The GraphQL query ids could not be loaded or validated
+  ResumeError                        # The checkpoint of a resumed run is missing or unreadable
+  AccountSessionBuildError           # An account session could not be built
+    AccountSessionAuthError          # The cookies of that account are missing or invalid
+    AccountSessionTransientError     # A temporary fault — the account stays in the pool
+    AccountSessionRuntimeError       # An unexpected fault while the session started
+  EngineError                        # Engine-level runtime error
+    RunFailed                        # Run completed but couldn't produce results
+      RateLimitError                 # All accounts rate-limited (429) — wait and retry
+      AuthError                      # Credentials invalid or expired (401/403)
+      NetworkError                   # Network/connectivity failure
+      ProxyError                     # Proxy misconfiguration or connectivity failure
+```
+
+The `AccountSession*` group tells a dead account from a temporary fault. `AccountSessionAuthError` means the
+cookies of that one account are finished, so Scweet cools it for a long period.
+`AccountSessionTransientError` means the fault was temporary, so the account stays available.
+
+These eight are importable from the top-level package:
+
+```python
+from Scweet import (
+    ScweetError, AccountPoolExhausted,
+    RunFailed, RateLimitError, AuthError, NetworkError, ProxyError, EngineError,
+)
+```
+
+The rest come from the module of the exceptions:
+
+```python
+from Scweet.exceptions import (
+    ConfigError, ManifestError, ResumeError,
+    AccountSessionBuildError, AccountSessionAuthError,
+    AccountSessionTransientError, AccountSessionRuntimeError,
+)
+```
+
+### Troubleshooting
+
+**Empty results / fewer tweets than expected**
+- Check your date range — Twitter search is often shallow on older dates
+- Check `display_type` — the default `"Latest"` is chronological; `"Top"` is a ranked selection and holds far fewer tweets
+- Your account may have hit its daily cap (`daily_requests_limit` / `daily_tweets_limit` in `ScweetConfig`). Check with `ScweetDB("scweet_state.db").accounts_summary()`
+- Run with logging enabled to see what's happening: `logging.basicConfig(level=logging.INFO)`
+
+**`AccountPoolExhausted`**
+- All accounts are cooling down or at daily limits. The error message includes counts: `total=N, unusable=M, cooling_down=K`
+- Wait for cooldowns to expire, or add more accounts
+- Reset cooldowns manually: `ScweetDB("scweet_state.db").reset_account_cooldowns()`
+- `rejected_auth_token=N` in the message: X answered its login page to that token. Copy a fresh `auth_token`
+  from a browser where you are logged in.
+
+**`RateLimitError`**
+- X has rate-limited your accounts. Wait for cooldowns (usually a few minutes) and retry
+- Add more accounts to spread the load
+
+**`AuthError`**
+- Your `auth_token` or `ct0` cookie has expired — refresh them from your browser
+- Use `ScweetDB("scweet_state.db").repair_account("username", force_refresh=True)` to trigger token refresh
+
+**`RunFailed` / `NetworkError`**
+- Check your internet connection and proxy configuration
+- X may have rotated GraphQL query IDs — pass `manifest_scrape_on_init=True` to `Scweet()` (or `--manifest-scrape-on-init` in the CLI) to auto-fetch fresh ones
+- `status=490` in the summary, with `no x-client-transaction-id header`: Scweet could not build the header,
+  so X answered 404 to each request. Scweet then gives the account no cooldown and retries the task, each
+  build from a new exit IP when the proxy URL holds `{session}`. When every attempt fails, X did not accept
+  the cookies of any account for the page that the header needs, or the proxy did not reach x.com. The state
+  file can hold an old row with a revoked token next to a fresh one; Scweet skips a row marked `unusable` and
+  reads the newest first. Add an account with a fresh `auth_token` from a browser where you are logged in, or
+  check the proxy.
+- A 404 with the header means a stale query id, not bad auth. Refresh the query ids as above.
+
+---
+
+## CLI
+
+Scweet ships with a `scweet` command-line tool installed automatically alongside the package. No extra setup required — just `pip install -U Scweet`.
+
+### Usage pattern
+
+```
+scweet [auth options] [config options] <subcommand> [subcommand options]
+```
+
+### Global options
+
+**Auth:**
+
+| Flag | Description |
+|------|-------------|
+| `--auth-token TOKEN` | `auth_token` cookie value |
+| `--cookies-file FILE` | Path to a cookies JSON file |
+| `--env-file FILE` | Path to a `.env` file |
+| `--db-path PATH` | SQLite state file (default: `scweet_state.db`) |
+
+**Config:**
+
+| Flag | Description |
+|------|-------------|
+| `--proxy PROXY` | Proxy URL or JSON string |
+| `--concurrency N` | Worker concurrency (default: `5`) |
+| `--manifest-scrape-on-init` | Scrape fresh query IDs from X's main.js on startup |
+
+### Output options
+
+Available on every subcommand:
+
+| Flag | Description |
+|------|-------------|
+| `--save` | Save results to file |
+| `--save-format {csv,json,both}` | File format (default: `csv`) |
+| `--save-dir DIR` | Output directory (default: `outputs`) |
+| `--save-name NAME` | Base filename for saved output |
+| `--pretty` | Print results as indented JSON to stdout |
+
+By default the CLI runs silently — no output is printed. Use `--save` to write results to a file, `--pretty` to print to stdout, or both together.
+
+### Subcommands
+
+#### `search`
+
+```bash
+scweet --auth-token TOKEN search [QUERY] [options]
+```
+
+`QUERY` is optional — you can use filters alone.
+
+| Flag | Description |
+|------|-------------|
+| `--since DATE` | Start date `YYYY-MM-DD` |
+| `--until DATE` | End date `YYYY-MM-DD` |
+| `--limit N` | Max tweets to return |
+| `--lang CODE` | Language code (e.g. `en`) |
+| `--display-type {Top,Latest}` | Default: `Latest` |
+| `--from USER [USER ...]` | Tweets from these users |
+| `--to USER [USER ...]` | Tweets sent to these users |
+| `--mention USER [USER ...]` | Tweets mentioning these users |
+| `--all-words WORD [WORD ...]` | Tweets containing ALL of these words (AND) |
+| `--any-words WORD [WORD ...]` | Tweets containing ANY of these words (OR) |
+| `--exact-phrases PHRASE [PHRASE ...]` | Tweets containing these exact phrases |
+| `--hashtags-any TAG [TAG ...]` | Tweets containing any of these hashtags |
+| `--hashtags-exclude TAG [TAG ...]` | Exclude tweets with these hashtags |
+| `--exclude-words WORD [WORD ...]` | Exclude tweets with these words |
+| `--tweet-type {originals-only,replies-only,retweets-only,exclude-replies,exclude-retweets}` | Filter by tweet type |
+| `--min-likes N` | Minimum likes |
+| `--min-replies N` | Minimum replies |
+| `--min-retweets N` | Minimum retweets |
+| `--has-images` | Must contain images |
+| `--has-videos` | Must contain videos |
+| `--has-links` | Must contain links |
+| `--has-mentions` | Must contain @mentions |
+| `--has-hashtags` | Must contain hashtags |
+| `--verified-only` | Verified accounts only |
+| `--blue-verified-only` | Blue verified accounts only |
+| `--place PLACE` | Place filter |
+| `--geocode GEOCODE` | Geocode filter (e.g. `40.7,-74.0,10km`) |
+| `--near PLACE` | Near this location (e.g. `"San Francisco"`) |
+| `--within RADIUS` | Radius for `--near` (e.g. `15km` or `10mi`) |
+| `--resume` | Resume from last checkpoint |
+| `--max-empty-pages N` | Stop after N consecutive empty pages |
+
+#### `profile-tweets`
+
+```bash
+scweet --auth-token TOKEN profile-tweets USER [USER ...] [options]
+```
+
+| Flag | Description |
+|------|-------------|
+| `--limit N` | Max tweets to return |
+| `--include-replies` | Read the tab "Posts and replies" instead of "Posts", so the result holds the replies of the user |
+| `--resume` | Resume from last checkpoint |
+| `--max-empty-pages N` | Stop after N consecutive empty pages |
+
+#### `followers` / `following` / `verified-followers`
+
+```bash
+scweet --auth-token TOKEN followers USER [USER ...] [options]
+scweet --auth-token TOKEN following USER [USER ...] [options]
+scweet --auth-token TOKEN verified-followers USER [USER ...] [options]
+```
+
+| Flag | Description |
+|------|-------------|
+| `--limit N` | Max users to return |
+| `--resume` | Resume from last checkpoint |
+| `--max-empty-pages N` | Stop after N consecutive empty pages |
+| `--raw-json` | Return raw API JSON instead of normalized dicts |
+
+#### `user-info`
+
+```bash
+scweet --auth-token TOKEN user-info USER [USER ...]
+scweet --auth-token TOKEN user-info --ids ID [ID ...]
+```
+
+No pagination — one API call per user, or one call per 100 ids.
+
+#### `tweet-info` / `tweet-replies` / `reposters`
+
+```bash
+scweet --auth-token TOKEN tweet-info ID [ID ...]           # up to 50 ids per request
+scweet --auth-token TOKEN tweet-replies ID --limit 200
+scweet --auth-token TOKEN reposters ID --limit 500
+```
+
+#### `search-users` / `trending` / `profile-media`
+
+```bash
+scweet --auth-token TOKEN search-users "python developer" --limit 50
+scweet --auth-token TOKEN trending --pretty
+scweet --auth-token TOKEN profile-media nasa --limit 100
+```
+
+#### `refresh-manifest`
+
+```bash
+scweet refresh-manifest
+# reposters: ROjiuYUeo... -> iH7h2J19n...   (or: "Every query id is current.")
+```
+
+### Examples
+
+```bash
+# Search (defaults to last 30 days — set explicit dates for reproducibility)
+scweet --auth-token TOKEN search "ChatGPT" --limit 200 --pretty
+
+# Search with date range and engagement filters
+scweet --auth-token TOKEN search "AI tools" \
+  --since 2026-01-01 --until 2026-06-01 \
+  --min-likes 100 --has-images --limit 500
+
+# Tweets from specific accounts containing a hashtag
+scweet --auth-token TOKEN search \
+  --from elonmusk naval sama \
+  --hashtags-any AI startups --limit 100
+
+# Pull a user's timeline, save to JSON
+scweet --cookies-file cookies.json profile-tweets elonmusk \
+  --limit 200 --save --save-format json
+
+# Get followers and pipe to jq
+scweet --auth-token TOKEN followers elonmusk --limit 1000 --pretty | jq '.[].username'
+
+# Lookup multiple profiles
+scweet --auth-token TOKEN user-info elonmusk OpenAI sama --pretty
+
+# Resume a previously interrupted search
+scweet --auth-token TOKEN search "python" --since 2026-01-01 --resume
+```
+
+### Help
+
+```bash
+scweet --help
+scweet search --help
+scweet followers --help
+```
+
+---
+
+## Migration from v4
+
+| v4 | v5 |
+|----|-----|
+| `Scweet.from_sources(...)` | `Scweet(cookies_file=...)` |
+| `scweet.scrape(words=["bitcoin"], ...)` | `s.search("bitcoin", ...)` |
+| `scweet.ascrape(...)` | `s.asearch(...)` |
+| `scweet.profile_tweets(usernames=[...])` | `s.get_profile_tweets([...])` |
+| `scweet.get_user_information(usernames=[...])` | `s.get_user_info([...])` |
+| `ScweetConfig.from_sources(overrides={...})` | `ScweetConfig(field=value)` |
+| Nested config (`pool.concurrency`) | Flat config (`concurrency`) |
+| `from Scweet.scweet import Scweet` | `from Scweet import Scweet` |
+
+---
+
+MIT License
+
+---
+
+Source: changelog.md
+
+# Changelog
+
+All notable changes to this project are documented in this file.
+
+## [5.9.0] - 2026-12-02
+
+A run now delivers what X has, or an error that names the cause, and every large method can yield its rows one at a time. Two defaults change behaviour, each to treat a defect: a search waits for the rate-limit window of X (`run_wait_max_s`, set `0` for the earlier stop), and a method raises where it returned `[]` for a refusal.
+
+### Added
+
+- **Streaming twins of the large methods.** `iter_search`, `iter_profile_tweets`, `iter_profile_media`, `iter_followers`, `iter_following` and `iter_verified_followers` yield each row as its page arrives, and the async twins `aiter_*` do the same with `async for`. The run holds no list of its rows, so the memory stays flat for any `limit`. A `break` stops the run and releases its accounts before the loop ends, and the run never reads more than `stream_buffer_pages` pages ahead of the consumer. With `save=True`, each page goes to the file as it arrives, so a crash keeps every page before it. The plain generator also works in Jupyter. The CLI commands of these six methods use them, with the same output.
+
+### Added (opt-in)
+
+- **`show_sensitive_content=True`** turns off "Hide sensitive content" in the search settings of each account before its first search, so a search and the replies of a tweet include the posts that X hides. It changes a setting of your account, so it is off by default.
+- **`young_account_ramp=True`** ramps the search of an account that Scweet uses for the first time, over 14 days. The stages are starting values, not a measurement.
+
+### Changed
+
+- **Version ranges for the dependencies.** `curl_cffi>=0.10,<1`: 0.10 is the first version where the library can remove a header of a page load (measured on 0.7.4 to 0.17). Upper bounds for `sqlmodel`, `SQLAlchemy`, `pydantic` and `XClientTransaction`, and lower bounds for `python-dotenv` and `beautifulsoup4`.
+- **The documents say that every user row carries `raw`.** Follower, following and user-info rows always held the full payload under `raw`, and the CSV held it too, while the documents said "only with `raw_json=True`". The rows do not change; `raw_json` stays accepted.
+
+### Fixed
+
+- **A search no longer ends at the first rate-limit window.** X allows 50 searches in 15 minutes for each account. A run leased its accounts once, and a worker left its account at the margin of the window, so one account and `limit=5000` returned 960 tweets and no error. Now the run leases a replacement while work remains, and when every account rests for the rate limit it waits for the first one to return, up to `run_wait_max_s` (20 minutes), and logs when. It does not wait for an account that rests after a network or an auth failure.
+- **A refused search no longer reads as "no more tweets".** X refuses the search of an account with HTTP 200, an error on the timeline, and no timeline. That answer counted as an empty page. Now it rests the account `search_refused_cooldown_s` (6 hours), and the interval moves to another account.
+- **A signed 404 and a lock no longer lose the interval.** Both failed the interval at once, also when another account was free. Now the interval moves to another account, as after a 401 or a 403.
+- **A locked account returns after its rest.** The status of a lock was not reusable, so the account never returned to the pool, also after the user unlocked it.
+- **A suspended account rests and says why.** X still shows a suspended user its own profile, so the self-lookup said "alive" and the account came back after each short cooldown. After a refusal, a 404, a 401 or a 403, Scweet now asks `verify_credentials` (a live check of 2026-12-02 saw X answer the search of a suspended account with 404 and an empty body); a suspended account rests `suspended_cooldown_s` (7 days), and the log names the suspension.
+- **No method turns a refusal into an empty list.** `get_followers`, `get_following`, `get_verified_followers`, `get_profile_tweets`, `get_profile_media`, `get_user_info`, `get_tweet_replies`, `get_reposters` and `search_users` returned `[]` when X refused or no account was usable. Now they raise `EngineError` with the status, or `AccountPoolExhausted`, as `search` does. An answer of X with no row and status 200 stays `[]`.
+- **A profile continues on another account when X stops the first one.** In a profile timeline or a follower list, a 429, an auth error or a lock ended that profile with the rows it had, and no error, while another account was free. Now the cursor moves to another account, up to `max_account_switches` times.
+- **A resume continues every open interval.** A search runs several intervals in parallel, but its checkpoint held one cursor that each interval wrote over: a resume continued the last writer, lost the progress of the others, and never planned the first intervals again. The checkpoint was also written only when the first run had `resume=True`, its key ignored the filters (`from_users=["alice"]` and `["bob"]` shared one), and the default dates of the day entered the key. Now every search keeps one checkpoint with each open interval and its cursor, keyed on the whole request, and `resume=True` continues exactly those intervals. A checkpoint of an earlier version still starts a resume.
+- **`get_profile_tweets`, `get_profile_media` and the follower methods resume.** They accepted `resume=True` and ignored it. Now each unfinished profile keeps its cursor, and `resume=True` continues it.
+- **The daily cap holds inside a run.** The cap of an account was checked only when a run took the account, so a long follower list kept one account past it. Now the run hands the work to another account when one reaches its cap.
+- **An ad is never a row.** The replies of a tweet held the promoted tweets that X puts in a module of replies: 5 of 42 rows in one real page.
+- **A search sends the switches of the web client of X.** It sent the switches of every operation, with the values of the bundled manifest: compared with a request of the web client, 9 of its 42 switches were missing, 3 were extra and 5 had another value. Now a live read of X gives SearchTimeline its own list, with the values of the logged-in user, in the order of X, and the search sends `withQuickPromoteEligibilityTweetFields` as the web client does. The live read now refreshes itself once a day (`manifest_auto_refresh_s`).
+- **A save name keeps its dots.** `save_name="elon.musk"` and `"elon.dev"` both wrote to `elon.csv`, and the default name of a query with a dot lost its end. Only `.csv` and `.json` count as an extension now.
+- **One slow answer of the proxy check does not end a run.** With `proxy_check_on_lease` (on by default), one timeout of the exit ended the run with 0 tweets, and the next requests through that exit answered. The check now tries twice. A failed check also rests the account as a network failure does: a 407 left the account with no rest, and the run leased it again at once.
+- **A split interval counts as open work.** When X ends a chain while tweets remain, the run splits the interval. A child that never ran left the run "completed", and the run deleted its resume checkpoint.
+- **`since:` and `until:` inside the query split the run.** Every interval sent the same window, so the run read the same pages several times. The operators now become the bounds of the run.
+- **The user-info and timeline paths respect the window of X.** They had no limiter. After a 429, the user-info path sent every later handle from the same account, and both paths released the account with no cooldown. Now they pace to `profile_window_request_limit`, stop an account at a 429, a refusal or a lock, rest it, and continue on another account.
+- **An account sends its API calls as the web client does.** The calls carried the headers of a page load of Chrome (`sec-fetch-mode: navigate`, an HTML `accept`, `upgrade-insecure-requests`), the language `en` for every account, and the home page as the referer of a search. Now they carry the headers of a fetch, the language of the `lang` cookie of the account, and the search page as the referer. The page load of x.com for the request signature no longer sends the headers of an API call.
+- **An account keeps one exit IP.** A proxy URL with `{session}` gave an account a new random token at each session build, and the page load of x.com for the request signature left through the global proxy with another token. One session at several IPs is the pattern of a stolen cookie. Now each account keeps one token for its API calls and its page loads, and moves to a new one only after a network failure of its exit.
+- **The sync methods work in Jupyter.** They called `asyncio.run`, which refuses to start where an event loop already runs.
+- **A pool with no usable account fails at once.** It waited `pool_wait_max_s` (120 s) for a cooldown that could not end.
+- **Two processes on one state file never lease one account.** The lease is now a conditional update.
+- **A refreshed manifest outlives its TTL.** One hour after `refresh_manifest()`, the engine used the bundled query ids again, and X answered 404.
+- **Workers that start together build the request signature once.** Each built it, and each build loaded x.com with the cookies of an account.
+
+## [5.8.3] - 2026-11-20
+
+A failed build of the request signature no longer ends a run, and a save never mixes two kinds of row in one file. No method, no setting and no default of 5.8.2 changes: a saved file keeps its name, and only a save of another kind of row goes to a file of its own. An unsigned request now reports the status `490` in place of `404`.
+
+### Fixed
+
+- **A save never mixes two kinds of row in one file.** The default name of a saved file of a profile method is the handle, for example `NASA.csv`, and every save appends. So `profile-tweets NASA`, `followers NASA` and `following NASA` with `--save` put rows of three shapes into one file. The default name does not change. Now a save whose rows are of another kind than the rows already in the file goes to a file named after the operation, for example `NASA_followers.csv`, and the log names that file. A second save of the same kind still appends to `NASA.csv`.
+- **A failed build of the request signature no longer ends a run with one account, and the account no longer rests for it.** When Scweet could not build the `x-client-transaction-id` header, X answered 404 to the request, and that 404 gave the account a cooldown and ended the task with no retry. A run with one account then ended with 0 tweets, and the next call raised `AccountPoolExhausted` until the cooldown ended. Now such a request reports the status `490`, the account takes no cooldown, and the task retries on the same account. Each new build of the signature also reaches a new exit IP when the proxy URL holds `{session}`, where every attempt used the same exit before. A 404 to a request that carried the header keeps its earlier treatment.
+
+## [5.8.2] - 2026-10-22
+
+A proxy with `{session}` now replaces an exit IP that fails, so one dead exit no longer costs a profile its rows. Every change is additive: no method and no default of 5.8.1 changes, and one field is new.
+
+### Fixed
+
+- **With `{session}` in the proxy URL, a proxy timeout no longer ends a profile timeline, a follower list or a lookup with no rows.** These paths send each request on one session of one account, and a request that failed in the network returned 0 rows at once. The profile timeline also reported the target as complete. A residential exit IP that times out stays dead for its session, so a plain repeat fails again. Now, when the proxy URL holds `{session}`, a request that fails in the network retries on the same account up to `network_error_retries` times (default 2). Each retry uses a new session token, so it leaves from a new exit IP, and the session keeps its cookies. A proxy URL without `{session}`, for example a static datacenter proxy, keeps the earlier behaviour.
+
+## [5.8.1] - 2026-09-28
+
+X now serves the page that the request signature needs only to a request with the cookies of an account that X accepts. This release follows that change. Every change is additive: no method, no field and no default of 5.8.0 changes.
+
+### Fixed
+
+- **A fresh `auth_token` works again when the state file also holds an old one** (#197). The bootstrap of the `x-client-transaction-id` header read the first account row of the state file, with no check. A row with a revoked token stays in the file as `unusable`; X answers its login page to that row, the header was never built, and every request of the fresh account answered 404. The bootstrap now skips a row marked `unusable`, reads the newest usable account first, and tries the next account when X rejects one.
+- **A rejected `auth_token` names itself** (#197). X answers its login page to a token that it does not accept, and that page still sets cookies. The import counted those cookies as a success and stored the reason `missing_csrf`. The reason is now `rejected_auth_token`, the warning says what to do, and a run that fails on 404 without the header explains the cause in its summary instead of ending as an expired cookie.
+- **`manifest_scrape_on_init=True` and `refresh_manifest()` give a manifest that X accepts** (#197). The scrape opened a session with no cookies and no proxy, and X answers its login page to such a request. It also extracted the feature switches of each operation and then stored the defaults in their place; with a fresh query id, X answers 404 to a request whose switches are not the ones the operation declares. The scrape now sends the cookies of a usable account, uses the configured proxy, and keeps the switches of each operation.
+
+## [5.8.0] - 2026-09-15
+
+This release removes the silent failures that a user could meet, makes the first run obvious, and adds the newest versions of Python. Every change is additive: no method, no field and no default of 5.7.x changes.
+
+### Fixed
+
+- **A run no longer fails silently when the request signature cannot build.** X answers HTTP 404 for a GraphQL request without the `x-client-transaction-id` header, and that 404 describes the request, not the account. The build of that header needs a live page of X; a transient network failure of that page left the header absent, and the run then rested the accounts one by one until it ended with no clear cause. Now the build retries with a backoff, a 404 rebuilds the header and retries the request on the same account before any cooldown, and a request that still cannot carry the header logs the reason.
+- **A wrong or expired `auth_token` now reports at once.** Before, the constructor gave no warning and the first call failed with a message about cooldowns. The provisioning now counts the usable accounts, and the constructor warns when none is usable and names the likely cause.
+- **A `cookies_file` accepts every shape that an inline `cookies=` accepts**, including a file exported by a browser cookie extension. The two paths now share one loader, so the same data gives the same accounts.
+- **`get_tweet_info`, `get_trending` and `get_user_info(user_ids=...)` raise a clear error on a refusal.** A missing or deleted item still gives no row and no error, but a transport failure or a non-200 status no longer returns a silent empty list.
+
+### Added
+
+- **Python 3.13 and 3.14 are supported and tested.** The test suite runs on Python 3.9 through 3.14.
+- **The package ships `py.typed`.** A type checker of a project that uses Scweet now reads the type hints of the library.
+- New `ScweetConfig` fields for the request signature: `transaction_init_attempts` (3), `transaction_init_backoff_s` (1.5), and `request_404_retries` (1). A `TransactionIdProvider.refresh()` method rebuilds the header on demand.
+
+### Changed
+
+- The README quickstart and the documentation teach the same first path: one `auth_token`, one call, one result. The quickstart code block runs as written, with no placeholder proxy. A test pins the two documents to the same first path.
+
+## [5.7.0] - 2026-09-14
+
+The read surface grows from 6 operations to 13, and the query-id refresh now covers every one of them. Every change is additive.
+
+### Added
+
+- **`get_tweet_info(tweet_ids)`** — full tweet records for ids you already hold, up to 50 ids in one request. A deleted id gives no row and no error.
+- **`get_tweet_replies(tweet_id, limit=...)`** — the replies under one tweet, as full tweet records, without the focal tweet itself.
+- **`get_reposters(tweet_id, limit=...)`** — the accounts that reposted one tweet, as user records.
+- **`get_user_info(user_ids=[...])`** — profile lookup by numeric id, up to 100 ids in one request; combines with lookup by username. When X refuses the id endpoint for a connection (it answers HTTP 403 there at times), the call raises an error that names the refusal and the username alternative, instead of returning an empty list.
+- **`search_users(query, limit=...)`** — the "People" tab of a search, as user records.
+- **`get_trending()`** — the trends of the explore page: the name, the context line with the post count, and the raw item.
+- **`get_profile_media(users, limit=...)`** — only the tweets of a profile that carry an image or a video.
+- **`get_profile_tweets(..., include_replies=True)`** — the timeline with the replies of the profile included.
+- **`refresh_manifest()`** and the CLI command **`scweet refresh-manifest`** — read fresh GraphQL query ids from the live bundles of X at any moment, and report each id that rotated. A stale id answers 404 for every request, so call this when requests start to fail.
+- Every new method has an async twin and a CLI subcommand: `tweet-info`, `tweet-replies`, `reposters`, `search-users`, `trending`, `profile-media`, `profile-tweets --include-replies`, `user-info --ids`.
+
+### Changed
+
+- **The query-id scrape now reaches the operations that `main.js` does not carry.** Some operations live in lazy chunk files. The scrape reads the chunk maps that the page of X embeds, sweeps the likely chunks first, and stops at the find — measured: the missing id was found within 9 small fetches. Before, an id outside `main.js` could never heal.
+- The bundled default ids were refreshed from the live bundle on 2026-09-13, and each new endpoint ships with its measured request allowance.
+
+## [5.6.0] - 2026-09-13
+
+Every change below is additive. A script written against 5.5.x reads the same values from the same fields.
+
+### Fixed
+
+- **A profile reported 0 followers, 0 following and 0 tweets.** X stopped sending the flat `legacy` object of a user and moved the counts into `relationship_counts`, `tweet_counts` and `action_counts`. The parser read only the old place, so `get_user_info`, `get_followers`, `get_following` and `get_verified_followers` returned a zero for every count. Captured 2026-09-13: one profile with 241,659,598 followers reported 0. The parser now reads the old place first and the new nodes after it, so an older answer of X keeps working. A real zero stays a zero.
+- A profile record now carries its banner image again, and the links inside the bio, for the same reason.
+
+### Added
+
+- **`get_verified_followers()` / `aget_verified_followers()` and the CLI command `verified-followers`.** The engine already supported the endpoint of X for the verified followers of a profile, and no public method reached it.
+- **A tweet record carries the fields that X already sends:** `views`, `quotes`, `bookmarks`, `lang`, `hashtags`, `mentions`, `urls`, `in_reply_to_tweet_id`, `in_reply_to_user`, `is_quote` and `is_retweet`. No extra request: the data was in the `raw` payload of every row.
+- **`quoted_tweet` and `retweeted_tweet`** hold the embedded tweet as a full tweet record, one level deep. `embedded_text` keeps its old value, which is the truncated text that X sends, so it can be shorter than the `text` of the nested record.
+- **`media.video_links`** holds the highest-bitrate MP4 of each video. An `m3u8` playlist is a stream index and not a file to save, so it is left out.
+- A user record carries `identity_verified`, `pinned_tweet_ids` and `description_urls`.
+
+### Changed
+
+- A count that X does not send reads `None` instead of `0`, so a caller can tell "unknown" from "zero". The counts `likes`, `retweets` and `comments` keep their old default of `0`.
+
+## [5.5.1] - 2026-09-13
+
+### Fixed
+
+- `beautifulsoup4` is now a declared dependency. Two modules import `bs4`, and the package arrived only through a transitive dependency, so one dependency-resolver change could break a fresh install.
+- The license badge in the README opens the tracked license file. The old link answered 404.
+- The FAQ names the release of the last live verification instead of a fixed month.
+
+### Changed
+
+- The test dependencies are declared in `requirements-dev.txt`. Before, a contributor who installed the package and ran `pytest` saw 5 async tests fail, because `pytest-asyncio` was installed only inside CI. `pip install -e . -r requirements-dev.txt` now installs everything the suite needs.
+- The repository no longer tracks IDE settings.
+
+## [5.5.0] - 2026-09-09
+
+A search works again. Released 5.4.0 returned HTTP 404 for every search, from every account, because X
+changed the page that the library reads to bootstrap itself. This release repairs that, and it raises the
+defaults that made a first run smaller and slower than the accounts allow. Every change below is verified
+with a live run against real accounts.
+
+### Fixed
+
+- **A search works again. Upgrade from 5.4.0 and 5.3: in those versions every search returned HTTP 404 from every account, and the library could not repair itself.** Both bootstrap paths read `https://x.com`, which answers a short shell page: it holds no `main.js` reference and no `"ondemand.s"` marker. So the manifest scrape found no bundle and kept a stale query ID, and the transaction-ID bootstrap built no `x-client-transaction-id` header. X answers 404 when that header is absent. Both paths now read `https://x.com/home`, and the six bundled query IDs are refreshed. The failure looks like a dead account, and it is not: a 404 from every account describes the request, not the credentials.
+- A proxy URL that carries a `{session}` placeholder works on every path. The proxy check on lease, the transaction-ID bootstrap, and the cookie bootstrap from an `auth_token` each sent the literal text `{session}` as the proxy user name, and a provider answers HTTP 407 for that name. Only the account session builder replaced it.
+- A locked account is no longer read as a successful empty page. X locks an account behind a human challenge and answers HTTP 200 with code 326 in the body. The engine now maps that answer to a `locked` status, rests the account for `locked_cooldown_s` (default 1 hour), and logs the unlock page (`https://x.com/account/access`). Before, the locked account stayed in rotation and silently returned nothing.
+
+### Changed
+
+- The daily caps per account rose: `daily_requests_limit` from 30 to 300, `daily_tweets_limit` from 600 to 6,000. The window limiter still bounds the burst rate to X's measured allowance (50 requests per 15 minutes).
+- `api_http_impersonate` now defaults to `"chrome"`, which follows the newest Chrome fingerprint that the installed `curl_cffi` supports. Before, the engine pinned `chrome120` (a December 2023 browser), and an old TLS fingerprint next to current cookies is a mismatch that anti-bot systems weigh.
+- `min_delay_s` now defaults to `1.0`: a floor between two requests of one account, so a burst does not arrive at wire speed. X counts the window total, so the floor costs little. Set `0` to remove it.
+- The followers/following paths now hold their own window budget, `relationship_window_request_limit` (default 45). X allows 50 requests per window at the graph endpoint and restricts an account there more easily than at a search, so the budget keeps a margin of 5 instead of spending the full search budget.
+- `search()` sorts by `"Latest"` by default. `"Top"` is a ranked selection: a measured 20,000-tweet Top order returned about 1,900 unique tweets because the ranked pages repeat. `"Latest"` is chronological and fills a volume order. Pass `display_type="Top"` for the old behavior. Note: a resume checkpoint keys on the full query including `display_type`, so a resume started under the old default does not match a run under the new default.
+
+## [5.4.0] - 2026-09-07
+
+### Added
+
+- A proxy URL can now contain a `{session}` placeholder, for example `http://user,session-{session}:pass@proxy.example.com:8000`. Each account session replaces it with a unique token, so each account keeps its own exit IP on a rotating proxy. Without it, every account shares one exit IP, and when that exit IP dies, every retry reaches the same dead exit and the run loses data. With it, a session that is built again after a transport failure gets a new token and a new exit IP, so a retry recovers. A proxy without the placeholder works unchanged.
+
+### Changed
+
+- Rate limiting now paces to X's real window (about 50 requests per account per 15 minutes) instead of a fixed delay between requests. A short run bursts its window budget and finishes far faster, and a long run no longer exceeds the window and triggers `429`s that get accounts blocked. New config: `window_request_limit` (50) and `rate_limit_window_s` (900). `min_delay_s` now defaults to `0` (an optional floor); `requests_per_min` is deprecated.
+
+### Fixed
+
+- An account now hands off a margin above its rate-limit window, so a large run meets far fewer `429`s. X returns `x-rate-limit-remaining` on each page, and the count can lag, so X sometimes answers `429` one request before the header reaches zero. A `429` loses the page and forces a retry. The run now stops an account when the header falls to `rate_limit_min_remaining` (2 by default), rests it until its window resets (from `x-rate-limit-reset`), and continues its cursor on a fresh account. A measured live 20,000-tweet order lost about 10% of the data to `429`s that the margin prevents. Set `rate_limit_min_remaining=0` for the old behaviour, which hands off only when the window is fully spent.
+- A large `Latest` search over a wide time range now returns far more of the data. A cursor chain of X stops at a depth limit while tweets remain in the range, and the run used to end there and report success. A measured live order of 20,000 tweets over 3 months returned about 21% before and about 90% after. The run now continues the range from the time of the oldest tweet it saw, which re-queries only the older, unfetched part. The run also splits the range into at least one interval per account, so every account does work and no account uses up its request budget on one dense interval. A `Top` search is ranked by engagement, not by time, and the top tweets of a range and of each half are mostly the same tweets, so the run does not continue a `Top` interval; use the `Latest` sort for a large volume. New config: `max_interval_depth` (100) caps the continuation as a safety backstop; the floor `scheduler_min_interval_s` and the result limit are the real bounds. Set `max_interval_depth=0` to turn the continuation off.
+- `max_empty_pages` now defaults to `3` instead of `1`. X sends an empty page in the middle of a chain while results remain, so a value of `1` ended the search at the first gap and returned a small part of the data while reporting success. A fixture where empty pages fall singly between data pages collected 2 of 6 tweets at `1` and all 6 at `3`. Set it back to `1` for the old behaviour.
+- An account is no longer blocked for 30 days by a routine message from X. A `401` or `403` from a page of tweets is not proof that an account is dead — X sends it for a tweet one account cannot read, while the credentials still work. The worker now confirms with a self-lookup of the account's own handle before the long block. An unconfirmed error gives a short cooldown, so a healthy account returns in minutes instead of a month. Set `pool_wait_max_s` and the cooldown fields in `ScweetConfig` to tune the behaviour.
+- A run no longer fails at once when every account is on a cooldown. It waits up to `pool_wait_max_s` (120s by default) for a cooldown to expire and retries, because a cooldown expires. Set `pool_wait_max_s=0` to keep the old immediate failure.
+- Account repair no longer reports success when the write fails. `_attempt_account_repair` returned `True` and logged "repair succeeded" even when the database write raised, so an operator believed the pool held a repaired account that was not there. It now returns `False` and logs a warning. A failed account release also logs a warning instead of passing silently, because a failed release drops the account from the pool with no record.
+
+## [5.3.1] - 2026-05-19
+
+### Fixed
+
+- Transaction-id bootstrap failure — Twitter changed the webpack manifest format, breaking the upstream `get_ondemand_file_url` regex (`XClientTransaction` 1.0.2). Replaced with positional string extraction that survives manifest reshuffles.
+
+---
+
+## [5.3.0] - 2026-04-14
+
+### Added
+
+- **`manifest_scrape_on_init=` constructor shorthand** — pass `manifest_scrape_on_init=True` directly to `Scweet()` without needing `ScweetConfig`. Overrides the config value (same pattern as `proxy=`).
+- **`--manifest-scrape-on-init` CLI flag** — scrape fresh GraphQL query IDs from X's `main.js` bundle on startup from the command line.
+- **`save_name=` parameter** on `search`, `get_profile_tweets`, `get_followers`, `get_following`, and `get_user_info` — set a custom base filename for saved output (without extension).
+
+### Changed
+
+- Documentation now marks `ct0` as optional in cookies examples — Scweet bootstraps it automatically from `auth_token`.
+- Manifest scrape docs updated to reflect the new top-level constructor arg and CLI flag.
+
+---
+
+## [5.2.0] - 2026-04-03
+
+### Added
+
+- **`proxy=` constructor shorthand** — pass a proxy URL directly to `Scweet(proxy="http://host:port")` without needing `ScweetConfig`. Overrides any proxy set in config.
+
+### Fixed
+
+- Python 3.9 compatibility — replaced `dict[str, Any] | str` union syntax with `Union[dict[str, Any], str]` in `ScweetConfig`. Pydantic evaluates field annotations at runtime, so the `|` syntax (PEP 604, Python 3.10+) caused a `TypeError` on 3.9.
+
+---
+
+## [5.1.0] - 2026-03-25
+
+### Added
+
+- **Command-line interface** — `scweet` command installed with the package. Subcommands: `search`, `profile-tweets`, `followers`, `following`, `user-info`. Full filter, auth, and output options. Use `--pretty` to print to stdout or `--save` to write files.
+- **`embedded_text`** field — populated for quote tweets (quoted tweet text) and retweets (full retweet text), extracted from the GraphQL response.
+- **`RateLimitError` / `AuthError`** — targeted exception subclasses of `RunFailed`, raised automatically based on dominant HTTP error codes (429 → `RateLimitError`, 401/403 → `AuthError`). Both exported from the top-level package.
+- **Canonical CSV column order** — `TWEET_COLUMN_ORDER` / `USER_COLUMN_ORDER` constants ensure consistent, human-readable column ordering. User and media fields are flattened to `user_screen_name`, `user_name`, `image_links` in CSV; Python/JSON output preserves nested structure.
+- Progress logging — human-readable start message with query/dates/limit; per-batch "Collected N / limit" updates; internal noise demoted to DEBUG.
+- Output schema tables, method docstrings, troubleshooting guide, and full error hierarchy in `DOCUMENTATION.md`.
+
+### Fixed
+
+- `strict` removed from `ScweetConfig` — errors always raise exceptions (was silently swallowed by default).
+- `--tweet-type` CLI choices corrected to `originals-only`, `replies-only`, `retweets-only`, `exclude-replies`, `exclude-retweets`.
+- `--hashtag` renamed to `--hashtags-any`, `--exclude` renamed to `--exclude-words` to match library parameter names.
+- Default search window extended from 7 to 30 days when `since` is omitted.
+- `configure_logging` removed from public exports (still used internally by the CLI).
+- `AccountPoolExhausted` message now includes account counts (total, unusable, cooling down).
+- `db_path` constructor argument now always takes precedence over `ScweetConfig(db_path=...)`.
+- Fixed `query=''` in runner logs (was reading wrong field from `SearchRequest`).
+
+---
+
+## [5.0.0] - 2025
+
+> **Why the rewrite?** The migration from browser automation to direct GraphQL API calls began in v3. Twitter/X progressively restricted anonymous access from 2023 onwards, making the browser-based approach increasingly brittle. v5 completed the transition by removing the browser dependency entirely. Scweet now calls X's internal GraphQL API directly — the same one the web app uses — authenticated with browser cookies. The result is faster, leaner (no headless browser), and maintainable as X's API evolves.
+
+### Added
+
+- Simplified public API: `Scweet`, `ScweetConfig`, `ScweetDB`, `configure_logging`.
+- Flat `ScweetConfig` (~35 fields, all with sensible defaults). No nested config sections.
+- Structured search filters: `all_words`, `any_words`, `exact_phrases`, `from_users`, `to_users`, `mentioning_users`, `hashtags_any`, `has_images`, `has_videos`, `min_likes`, `min_replies`, `min_retweets`, geo filters, and more.
+- Profile tweets: `get_profile_tweets()` / `aget_profile_tweets()`.
+- Followers/following: `get_followers()` / `aget_followers()`, `get_following()` / `aget_following()` with optional `raw_json` toggle.
+- User info: `get_user_info()` / `aget_user_info()`.
+- Output saving: `save=True` + `save_format="csv|json|both"` on all methods.
+- Resume interrupted searches: `resume=True` (SQLite cursor checkpoints).
+- Auto-updating GraphQL query IDs: `ScweetConfig(manifest_scrape_on_init=True)`.
+- Account management via `ScweetDB`: `accounts_summary`, `list_accounts`, `repair_account`, `reset_account_cooldowns`, `clear_leases`, `reset_daily_counters`, and more.
+- SQLite-backed account pool with lease/heartbeat lifecycle, daily caps, and cooldown tracking.
+- `XClientTransaction` header generation (required by X since late 2024).
+- `configure_logging()` helper with `simple` and `detailed` profiles.
+
+### Breaking (vs v4)
+
+- Removed legacy import path `from Scweet.scweet import Scweet`.
+- Removed legacy constructor args `n_splits`, `concurrency` (on constructor — use `ScweetConfig(concurrency=...)`).
+- Removed legacy query input keys on `scrape`/`ascrape` (`words`, `from_account`, etc.).
+- Removed `ResumeMode`, `BootstrapStrategy`, `ApiHttpMode` from public exports.
+- Removed nested config sections (`pool.concurrency` -> `concurrency`, `operations.daily_requests_limit` -> `daily_requests_limit`, etc.).
+- Config is now a flat `ScweetConfig` Pydantic model (no `from_sources` class method).
+- Constructor is now `Scweet(cookies_file=, auth_token=, cookies=, db_path=, config=)`.
+- `scrape()`/`ascrape()` replaced by `search()`/`asearch()`.
+- Resume mode is `db_cursor` only (CSV-based resume removed).
+
+### Removed
+
+- `nodriver` dependency and browser-based login.
+- `requests` HTTP fallback (v5 requires `curl_cffi`).
+- Legacy CSV resume mode.
+- `DOCUMENTATION.md` (was stale v4 docs; recreated for v5).
+
+---
+
+Source: contributing.md
+
+# Contributing to Scweet
+
+Thanks for taking the time. Contributions are welcome — bug reports, fixes, and well-scoped feature additions.
+
+**A note on issue history:** v5 is a complete rewrite using a fundamentally different approach (direct GraphQL API calls via `curl_cffi`) compared to v1–v3, which used browser automation. All issues filed against prior versions were closed when v4 launched — they simply don't apply to the current codebase.
+
+---
+
+## Reporting a bug
+
+Open an issue using the **Bug Report** template. Include:
+
+- Scweet version (`pip show Scweet`)
+- Python version and OS
+- Minimal code to reproduce
+- Full error output (traceback + any log lines)
+
+---
+
+## Submitting a pull request
+
+1. Fork the repo and create a branch off `master`
+2. Install in editable mode, with the test dependencies: `cd Scweet && pip install -e . -r requirements-dev.txt`
+3. Run the test suite: `pytest tests/ -v --ignore=tests/test_integration.py`
+4. A new method of the client needs its CLI subcommand in the same change, and a new keyword needs its flag. `tests/test_cli_parity.py` fails otherwise.
+4. All tests must pass. Add tests for new behaviour.
+5. Keep the PR focused — one change per PR is easier to review and merge
+
+---
+
+## What we're looking for
+
+Good contributions:
+- Bug fixes with a regression test
+- Improvements to error messages or log output
+- Documentation corrections
+- New structured search filter fields (if they map directly to X's GraphQL parameters)
+- Login with username/password credentials (currently only cookie/token auth is supported — a credential-based login flow would be a valuable addition)
+- Any other useful functionality that fits the library's scope
+
+Out of scope (for now):
+- Alternative HTTP backends (curl_cffi is intentional — TLS fingerprint spoofing matters)
+- Browser automation (v5 removed this deliberately)
+
+If you're unsure whether something is in scope, open a discussion in [GitHub Discussions](https://github.com/Altimis/Scweet/discussions) before writing code.
+
+## Working on the documentation
+
+`DOCUMENTATION.md`, `CHANGELOG.md` and `CONTRIBUTING.md` at the root of the repository hold the text. The site
+copies them before each build, so you edit the file at the root and never a copy.
+
+```bash
+make docs-install   # install mkdocs and the theme
+make docs-serve     # read the site at http://127.0.0.1:8000/Scweet/ while you edit
+make docs-check     # build the site, then verify it
+```
+
+`make docs-check` answers three questions: does every page exist, does each page hold every section of its
+source file, and does every internal link reach a page. The same file runs in the workflow, so a result on
+your machine and a result in CI agree.
+
+A pull request builds the site and keeps it as an artifact for 14 days. Nothing reaches the public site until
+a maintainer starts the deploy.
