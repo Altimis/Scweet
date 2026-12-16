@@ -55,6 +55,41 @@ def on_pre_build(config, **kwargs) -> None:
         target.write_bytes(new_text)
 
 
+def _nav_pages(nav) -> list[str]:
+    """The Markdown files of the navigation, in the order of the menu."""
+    pages: list[str] = []
+    for item in nav or []:
+        value = next(iter(item.values())) if isinstance(item, dict) else item
+        if isinstance(value, list):
+            pages.extend(_nav_pages(value))
+        elif isinstance(value, str) and value.endswith(".md"):
+            pages.append(value)
+    return pages
+
+
+def _without_front_matter(text: str) -> str:
+    if text.startswith("---\n"):
+        end = text.find("\n---\n", 4)
+        if end != -1:
+            return text[end + 5 :].lstrip("\n")
+    return text
+
+
+def on_post_build(config, **kwargs) -> None:
+    """Write `llms-full.txt`: every page of the menu in one Markdown file, for an AI assistant that reads the site.
+
+    `docs/llms.txt` is the short index and links this file. One build writes both from the same pages, so the file
+    cannot fall behind the site.
+    """
+    docs_dir = Path(config["docs_dir"])
+    parts = ["# Scweet: the full documentation\n\nEvery page of https://altimis.github.io/Scweet/ in the order of its menu.\n"]
+    for page in _nav_pages(config["nav"]):
+        source = docs_dir / page
+        if source.is_file():
+            parts.append(f"\n---\n\nSource: {page}\n\n" + _without_front_matter(source.read_text(encoding="utf-8")))
+    (Path(config["site_dir"]) / "llms-full.txt").write_text("".join(parts), encoding="utf-8")
+
+
 def on_serve(server, config, **kwargs):
     """Watch each document at the root, so `mkdocs serve` rebuilds when you edit the real file.
 

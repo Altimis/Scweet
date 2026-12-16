@@ -60,6 +60,7 @@ Runs on Apify. **You do not need X accounts, cookies or proxies.**
 - Configure and run **from your browser**, no code needed, or drive it from code with the [Python API](https://apify.com/altimis/scweet/api/python)
 - **Search** tweets, profile timelines, follower / following lists
 - **Monitor** accounts, a brand or a token on a schedule, with no server to run
+- **Give it to an AI agent** as an MCP tool (Claude, Cursor, VS Code) or a LangChain / CrewAI tool: [guide](https://altimis.github.io/Scweet/guides/use-with-ai-agents/)
 - **Export** in different formats (**JSON, CSV or XLSX**)
 - **Free tier included**; pay-as-you-go pricing is on the Actor page
 
