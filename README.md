@@ -353,7 +353,7 @@ Yes. Both are broken as of 2024–2025. Scweet uses a different, currently-worki
 A single account typically handles hundreds to a few thousand tweets per day before hitting rate limits. Multi-account pooling scales this proportionally. The hosted Apify actor manages accounts and rate limits automatically.
 
 **Will my account get banned?**
-Never use your personal account — use dedicated accounts only. To reduce risk further: use **multiple accounts** (distributes load) and pair each with a **proxy** (prevents all requests from one IP).
+X can restrict any account that it considers automated. Use a dedicated account, never your personal one, and keep your volume low.
 
 **Does it work for private accounts?**
 No. Only publicly visible content is accessible.
