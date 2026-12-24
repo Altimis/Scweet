@@ -236,7 +236,7 @@ For multi-account runs, use `--cookies-file cookies.json`.
 
 ## Multiple accounts & proxies
 
-For higher throughput and reduced ban risk, use several dedicated accounts. List them in `cookies.json`, and replace each value that starts with `YOUR_`.
+For higher throughput, use several accounts. List them in `cookies.json`, and replace each value that starts with `YOUR_`.
 
 **A fixed proxy for each account**, for example datacenter or ISP proxies:
 
@@ -276,7 +276,7 @@ One page of X is easy to fetch. 10,000 tweets is not, because accounts get rate-
 - If a run stops, `resume=True` continues from the last saved point instead of starting again.
 
 **Your accounts stay usable**
-- Scweet reads the rate-limit headers of X and stops each account 2 requests before its limit, so X does not block it.
+- Scweet reads the rate-limit headers of X and stops each account 2 requests before its limit.
 - Scweet identifies the cause of each error. A bad request, an old query id and a dead session are handled differently, so a small error does not cost you an account.
 - Scweet records the state of each account (locked, suspended, rate-limited) and waits the needed time before it uses that account again.
 
@@ -288,7 +288,7 @@ One page of X is easy to fetch. 10,000 tweets is not, because accounts get rate-
 - 25 fields per tweet, including view counts, quotes, bookmarks, language and the nested quoted or retweeted post.
 
 **Or let us run it for you**
-- The [hosted version](https://apify.com/altimis/scweet?fpr=a40q9) does all of the above on our accounts and proxies. Free trial included.
+- The [hosted version](https://apify.com/altimis/scweet?fpr=a40q9) runs all of this for you. Free trial included.
 
 > Also on [twint](https://github.com/twintproject/twint) and [snscrape](https://github.com/JustAnotherArchivist/snscrape): both are unmaintained and no longer work against X's current backend. If you are migrating from either, Scweet covers the same ground and more.
 
@@ -377,6 +377,12 @@ Open a thread in [**GitHub Discussions**](https://github.com/Altimis/Scweet/disc
 ## Contributing
 
 Bug reports, feature suggestions, and PRs are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md).
+
+---
+
+## Responsible use
+
+Scweet is an independent project. It is not affiliated with X Corp. or endorsed by it. You are responsible for how you use it: follow the terms of X, the law of your country, and the privacy rules for personal data.
 
 ---
 
