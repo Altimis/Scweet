@@ -5,11 +5,8 @@ description: nitter.net and xcancel are offline. Read the latest posts of X acco
 
 # A Nitter alternative in Python: read X accounts and make an RSS feed
 
-Many people used Nitter to read X accounts without the X website, often through its RSS feeds. X sent
-cease-and-desist letters to the project in August and September 2026
-([TechCrunch, 2026-08-25](https://techcrunch.com/2026/08/25/x-sends-cease-and-desist-to-open-source-project-nitter-over-alleged-scraping/),
-[TechCrunch, 2026-09-15](https://techcrunch.com/2026/09/15/nitter-and-xcancel-are-dead-again-after-xs-latest-legal-actions/)).
-nitter.net and xcancel.com are offline, and GitHub shows the repository `zedeus/nitter` as archived.
+Many people used Nitter to read X accounts without the X website, often through its RSS feeds. nitter.net and
+xcancel.com are offline, and GitHub shows the repository `zedeus/nitter` as archived.
 
 This page reads the same data from Python: the latest posts of a list of accounts, only the posts that are new
 since the last run, and an RSS file that a feed reader can open.
